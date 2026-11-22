@@ -267,6 +267,21 @@ flowchart LR
 
 `PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`；用户取消记为 `canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
 
+**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 把 abort 标为 `user`，记 `canceled`，不弹超时。
+
+**加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化）：
+
+| 状态 / 时机 | 用户看到的大致文案 |
+|-------------|-------------------|
+| `rate_limited` | 「请 N 秒后再试」；倒计时中禁用重试按钮 |
+| `connecting` / 前 2s | 「正在连接规划引擎…」 |
+| `waiting_ttft` / `slow_ttft`（未满 8s） | 「正在为{城}检索景点和交通信息…」 |
+| `streaming` | 「正在安排{城}的行程…」 |
+| `idle_gap` | 「连接较慢，仍在生成…」 |
+| ≥20s 仍 pending | 「高峰期生成较慢…」；可建议减少天数 |
+| `failed` + `timeout` | 超时文案（天数越多越提示减少天数） |
+| `canceled` | 「已取消生成」+ 保留城市/天数/预算摘要 |
+
 ## 鉴权与匿名合并
 
 | 本地键 | 用途 |
@@ -323,8 +338,10 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 **何时附带定位**（`needsUserLocation`，避免进页弹权限）：
 
-- 文案匹配「附近 / 当前位置 / 当地」等显式意图；或
-- 问天气/出行类且未点名已知城市列表中的目的地
+- 文案匹配「附近 / 当前位置 / 当地 / 这附近」等显式意图；或
+- 问天气/出行类（天气、下雨、穿衣、适不适合出门等）且**未**命中内置城市名正则（含国内省会/热门城 + 东京/首尔/曼谷等常见出境城）
+
+点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` 仍会尝试定位。
 
 定位超时 8s，`maximumAge` / 缓存 TTL 均为 10min，并发请求合并为单次 inflight；反查走 `reverseGeocodeLocation`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。Profile 页进页调 `fetchMe` 刷新缓存用户；失败清本地会话；部分菜单项仍为「功能开发中」占位。
 
@@ -338,6 +355,8 @@ docker build -t travel-h5 .
 docker run --rm -p 8080:80 travel-h5
 ```
 
+`nginx.conf` 把 `/api/` 反代到 `http://server:5000`（SSE：`proxy_buffering off`，读写超时 3600s）。与后端联调的最小 Compose 见 `travel-agent-server` README「Docker」节——**后端服务名必须叫 `server`**。
+
 本地开发不必起 H5 容器：`npm run dev` + 本机后端 `:5000` 即可。
 
 ## 故障排查
@@ -346,7 +365,10 @@ docker run --rm -p 8080:80 travel-h5
 |------|------|
 | 开发时对话 / 规划卡住或中断 | 确认后端在 `:5000`；Vite proxy 超时已关，勿再套一层会缓冲 SSE 的代理 |
 | 规划页一直 connecting | 12s 连接超时；检查网络与后端 `/api/heartbeat` |
-| `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；等待 `retryAfter` 后重试 |
+| `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
+| 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
+| 离开 Detail 后算取消而非超时 | 预期：`onUnmounted` 标 `user` abort → `canceled` |
+| `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
 | 登录态丢失 | Axios 收到 `401` 会清本地 Token；核对后端 `JWT_SECRET` |
 | 登录后看不到匿名会话 / 规划 | 确认注册登录请求带了同一 `travel-client-id`；换浏览器或清 localStorage 会丢匿名侧数据 |
