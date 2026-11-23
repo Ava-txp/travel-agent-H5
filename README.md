@@ -106,7 +106,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 | `/detail`  | detail  | Detail      | 行程详情         | 隐藏   |
 | `/plans`   | plans   | PlanRecords | 行程记录列表     | 隐藏   |
 
-`App.vue` 根据 `route.meta.hideTabbar` 控制底部导航显隐。
+`App.vue` 根据 `route.meta.hideTabbar` 控制底部导航显隐。**无路由鉴权守卫**——匿名可用全站；登录为可选增强（合并数据 / 个人页）。
 
 ## API 面
 
@@ -122,7 +122,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 | `mergedConversations` | 本次合并的匿名会话数；`Login.vue` 大于 0 时 toast「已同步 N 个会话」 |
 | `mergedPlans` | 后端同样返回；**前端 `AuthResult` 未声明、UI 未展示**，但规划仍会合并进账号 |
 
-`fetchMe` → `GET /auth/me`；`logout` 调 `POST /auth/logout` 后无论成败都 `clearAuthSession`。
+`fetchMe` → `GET /auth/me`；`logout` 调 `POST /auth/logout` 后无论成败都 `clearAuthSession`。`clearAuthSession` **只清** `travel-auth-token` / `travel-auth-user`，**保留** `travel-client-id`（以及可能残留的 `travel-last-conversation-id`），以便登出后匿名身份连续。
 
 ### 行程与对话 `api/travel/*`
 
@@ -157,12 +157,12 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 列表：服务端已按 `pinned DESC, updatedAt DESC`；抽屉打开后 `sortConversations` 再排一次（同规则）。摘要含 `preview`（最近消息文本或 `[图片]`）。
 
-**SSE（原生 fetch + `api/sse.ts`）**
+**SSE（原生 `fetch`）**
 
-- `streamTravelRecommend` → `POST /api/travel/recommend`  
-  事件：`stage` / `meta` / `day` / `budget` / `done` / `error`（限流带 `retryAfter`）
-- `streamTravelChat` → `POST /api/travel/chat`  
-  按 SSE 回调 `chunk`；可传 `conversationId` 续聊，省略则后端新建并在 `done` 中回传 id
+- `streamTravelRecommend` → `POST /api/travel/recommend`，经公共 **`consumeSseJson`（`api/sse.ts`）**  
+  事件：`stage` / `meta` / `day` / `budget` / `done` / `error`（限流带 `retryAfter`）。首个 `stage` 会把 `usePlanLoad` 从 `connecting` 推进到 `waiting_ttft`。
+- `streamTravelChat` → `POST /api/travel/chat`，**自建 ReadableStream 解析**（**不**走 `api/sse.ts`）  
+  按 SSE 回调 `chunk`；可传 `conversationId` 续聊，省略则后端新建并在 `done` 中回传 id。`done.content` 兼容对象 `{ conversationId, content, usage? }` 或纯字符串；仅当尚无 chunk 文本时才用 `content` 回填。
 
 **聊天请求可选字段**（`streamTravelChat` / `ChatLocationPayload`）：
 
@@ -185,16 +185,17 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 `applyRecommendEvent`（文件 `mergePlanEvent.ts`）：按 `day` 号覆盖同日；`done` 整包替换局部合并结果。
 
-**聊天 `done`**：服务端 `content` 为 `{ conversationId, content, usage }`；H5 `streamTravelChat` 只取前两者写入结果，`usage`（上下文窗口统计）目前未展示。
+**聊天 `done`**：见上；`usage`（上下文窗口统计）目前未展示。
 
-**上传**：`uploadTravelImage` → multipart field `file`（Axios 须去掉默认 `Content-Type`，让浏览器带 boundary）；成功返回 `{ id, url, mime, width?, height? }`。`url` 为后端相对路径 `/api/travel/uploads/files/<id>`，经 Vite/Nginx 同源反代可读；后端对该 GET **无鉴权**且 `Cache-Control` 约一年 immutable。随后 chat 只传 `{ id, type: "image" }`（最多 3）。常见失败文案来自后端：MIME 不符、>5MB、缺 `file`、附件非当前 owner。
+**上传**：选图时即 `compressImageFile` + `uploadTravelImage`（`addImageFiles`，**不是**点发送才上传）。multipart field `file`（Axios 须去掉默认 `Content-Type`，让浏览器带 boundary）；成功返回 `{ id, url, mime, width?, height? }`。`url` 为后端相对路径 `/api/travel/uploads/files/<id>`，经 Vite/Nginx 同源反代可读；后端对该 GET **无鉴权**且 `Cache-Control` 约一年 immutable。随后 chat 只传 `{ id, type: "image" }`（最多 3）。常见失败文案来自后端：MIME 不符、>5MB、缺 `file`、附件非当前 owner。
 
 ### HTTP 客户端 `api/axiosRequest.ts`
 
 - `baseURL: /api`
 - REST `timeout: 120000`（120s）
 - 请求拦截：注入 `Authorization: Bearer <token>`、`X-Client-Id`
-- 响应拦截：校验 `status === ok`；`401` 时清除本地会话
+- 成功拦截：**HTTP status 必须 `=== 200`**（其它 2xx 也会当失败），且 body `status` 缺省或为 `ok`
+- 失败映射（`ApiError.fromStatus`）：`429`→`rate_limited`；`401`→`auth`（并 `clearAuthSession`）；`408`/`504`→`timeout`；`≥500`→`server`；其余 `unknown`
 
 开发代理（`vite.config.ts`）：`/api` → `http://localhost:5000`，`timeout` / `proxyTimeout` 为 `0`，避免长 SSE 被 Vite 掐断。Chat SSE 错误多为原始 `Error`（无 `ApiError.kind`）；规划 SSE 才映射 `RATE_LIMITED` / `PARSE_FAILED`。
 
@@ -231,7 +232,9 @@ flowchart TB
 
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
-`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+
+无效 `/chat?id=`（详情 404/失败）：toast 后 `resetToEmptyChat`（清消息与路由 id）。
 
 `useChatScroll`（`composables/chat/useChatScroll.ts`）：距底 ≤ `BOTTOM_THRESHOLD`（80px）视为贴底并置 `stickToBottom`；用户上滑后内容更新不再自动滚。流式 chunk 经 `requestAnimationFrame` 合并为一帧最多滚一次；`scrollTop` 即时赋值（避免 `smooth` 排队误判），并在下一帧再贴一次以适配 Markdown 布局结算。强制滚底传 `{ force: true }`（如切会话）。
 
@@ -255,7 +258,7 @@ flowchart LR
 
 | 点 | 行为 |
 |----|------|
-| 目的地 | 只读字段 → `van-area`；数据来自 `@vant/area-data` 的 `areaList`（升级城市包需升该依赖） |
+| 目的地 | 只读字段 → `van-area`（`columns-num=2`，取最后一级市名）；数据来自 `@vant/area-data` 的 `areaList`（升级城市包需升该依赖） |
 | 热门城市 | 写死 8 城：北京/上海/广州/深圳/成都/杭州/西安/重庆；点选填入 `destination` |
 | 跳转防抖 | `debounceLeading(..., 1500)`：首次立即 `router.push`，1.5s 内重复点击忽略 |
 | 校验 | 目的地非空；预算数字且 ≥ 100；天数 1–30（与后端一致） |
@@ -268,6 +271,8 @@ flowchart LR
 | `timeouts.ts` | 连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
 `PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`；用户取消记为 `canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
+
+**Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。
 
 **错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 把 abort 标为 `user`，记 `canceled`，不弹超时。
 
@@ -397,6 +402,10 @@ docker run --rm -p 8080:80 travel-h5
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
 | 生成中点历史会话无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
 | 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
+| 登出后 clientId 变了 | 预期：登出保留 `travel-client-id`；只有清站点数据才会换匿名身份 |
+| 选图后很久才可发 | 预期：选图即上传；等 `ready` 再发，不是点发送才上传 |
+| `/chat?id=` 打不开旧会话 | 详情失败会 toast 并重置空聊；核对 owner / id |
+| REST 偶发「请求失败」但像 2xx | Axios 成功拦截要求 **恰好 200** + body `ok` |
 | `/plans` 删除后仍在 | 确认对话框是否取消；成功应本地 filter；刷新仍在则查 `DELETE /plans/:id` 与 owner |
 | Markdown 变成纯文本 | `DOMPurify` 未初始化时 fail-closed；浏览器环境应有 `window` |
 | Profile 显示未登录但有 Token | `fetchMe` 失败会清会话；核对后端 `JWT_SECRET` / Token 是否过期 |
