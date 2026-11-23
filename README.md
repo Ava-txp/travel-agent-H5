@@ -146,6 +146,8 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 `title` 由后端派生（`{city}行程规划 · {days}天`）。`PlanRecords` 点进详情走 `/detail?id=` → `usePlanLoad` 读 `fetchPlanDetail`（不再 SSE）。生成规划时需带同一 `X-Client-Id`，否则 `done` 可能无 `id`、记录列表为空。
 
+**规划记录页**（`PlanRecords.vue`）：进页 `fetchPlans`；离开 `onUnmounted` 会 abort 列表请求（避免卸载后 toast）。删除走 `showConfirmDialog` → `deletePlan` → 本地 filter；返回优先 `history.back()`，无历史则 `/`。
+
 **会话 PATCH**（`updateConversation` → `PATCH /travel/conversations/:id`）：
 
 | 字段 | 用法 |
@@ -233,7 +235,7 @@ flowchart TB
 
 `useChatScroll`（`composables/chat/useChatScroll.ts`）：距底 ≤ `BOTTOM_THRESHOLD`（80px）视为贴底并置 `stickToBottom`；用户上滑后内容更新不再自动滚。流式 chunk 经 `requestAnimationFrame` 合并为一帧最多滚一次；`scrollTop` 即时赋值（避免 `smooth` 排队误判），并在下一帧再贴一次以适配 Markdown 布局结算。强制滚底传 `{ force: true }`（如切会话）。
 
-历史抽屉交互（`useChatHistory`）：长按条目弹出菜单 → 置顶、重命名、删除；重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
 
 ## 行程规划模块
 
@@ -312,7 +314,9 @@ Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块：
 
 **常见问题**（`CHAT_FAQS`）：四条文案芯片（北京景点 / 上海美食 / 成都三日游 / 旅行保险）；点击 `faqClick` → 直接当用户问题发送，**不**带 `sceneHint`。
 
-`useChatSend`：选快捷入口 → 设 `sceneHint` + 预填草稿；发消息前可压缩上传图片；`spot_sign` / `food_menu` 默认尝试附带定位。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
+`useChatSend`：选快捷入口 → 设 `sceneHint` + 预填草稿，并 toast「请添加图片后发送」；发消息前可压缩上传图片；`spot_sign` / `food_menu` 默认尝试附带定位。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
+
+**待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer 禁用发送（toast「图片上传中，请稍候」）；存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
 
 H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFromText` / `SCENE_ANSWER_OUTLINE`。**当前无其它模块 import**——实装在服务端；前端改展示/脱敏前勿当死代码删掉契约。
 
@@ -323,7 +327,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 | 鉴权       | `utils/auth` Token 存取；拦截器注入 `Authorization`      |
 | 客户端标识 | `utils/clientId` → 请求头 `X-Client-Id`                  |
 | 多模态     | `imageCompress` → `uploadTravelImage` → `sceneHint` 加权 |
-| 内容渲染   | `marked` + `DOMPurify` → `renderMarkdown`                |
+| 内容渲染   | `marked`（GFM + `breaks`）+ `DOMPurify` → `renderMarkdown`；消毒不可用时 **fail-closed** 转义为纯文本+`<br>` |
 | 定位       | `utils/geolocation`：按需 `getUserLocation`，缓存 10min；反查失败仍返回 lat/lon |
 
 **图片压缩**（`utils/imageCompress.ts`，发送前强制走）：
@@ -391,4 +395,8 @@ docker run --rm -p 8080:80 travel-h5
 | 进 Chat 没有上次会话 | 预期：须带 `/chat?id=` 或从历史抽屉打开；`travel-last-conversation-id` 不会自动恢复 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
+| 生成中点历史会话无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
+| 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
+| `/plans` 删除后仍在 | 确认对话框是否取消；成功应本地 filter；刷新仍在则查 `DELETE /plans/:id` 与 owner |
+| Markdown 变成纯文本 | `DOMPurify` 未初始化时 fail-closed；浏览器环境应有 `window` |
 | Profile 显示未登录但有 Token | `fetchMe` 失败会清会话；核对后端 `JWT_SECRET` / Token 是否过期 |
