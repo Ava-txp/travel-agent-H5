@@ -196,6 +196,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 - 请求拦截：注入 `Authorization: Bearer <token>`、`X-Client-Id`
 - 成功拦截：**HTTP status 必须 `=== 200`**（其它 2xx 也会当失败），且 body `status` 缺省或为 `ok`
 - 失败映射（`ApiError.fromStatus`）：`429`→`rate_limited`；`401`→`auth`（并 `clearAuthSession`）；`408`/`504`→`timeout`；`≥500`→`server`；其余 `unknown`
+- 成功分支现有调试残留：`console.log("response", response)`（`axiosRequest.ts`）；联调噪音来源，上线前可删，不影响错误映射
 
 开发代理（`vite.config.ts`）：`/api` → `http://localhost:5000`，`timeout` / `proxyTimeout` 为 `0`，避免长 SSE 被 Vite 掐断。Chat SSE 错误多为原始 `Error`（无 `ApiError.kind`）；规划 SSE 才映射 `RATE_LIMITED` / `PARSE_FAILED`。
 
@@ -233,6 +234,8 @@ flowchart TB
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
 `useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+
+**离开 Chat 页**：`Chat.vue` `onUnmounted` 会调用 `abortPendingRequest` + `abortLoadRequest`（并 `disposeScroll` / `disposeHistory`）。正在流式生成时直接返回/切路由 = 中止 SSE；已展示 partial 保留在内存里，但若未等 `done` 就卸载，是否与后端落库对齐取决于服务端 abort 语义（见后端 README）。
 
 无效 `/chat?id=`（详情 404/失败）：toast 后 `resetToEmptyChat`（清消息与路由 id）。
 
@@ -276,18 +279,23 @@ flowchart LR
 
 **错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 把 abort 标为 `user`，记 `canceled`，不弹超时。
 
-**加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化）：
+**加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化；实现：`composables/plan/hints.ts`）：
 
 | 状态 / 时机 | 用户看到的大致文案 |
 |-------------|-------------------|
 | `rate_limited` | 「请 N 秒后再试」；倒计时中禁用重试按钮 |
 | `connecting` / 前 2s | 「正在连接规划引擎…」 |
 | `waiting_ttft` / `slow_ttft`（未满 8s） | 「正在为{城}检索景点和交通信息…」 |
+| 已满 8s、未满 20s（且非 streaming / idle_gap） | 「{N} 天行程生成中，通常需要 15–30 秒」（无天数则「行程生成中，请稍候」） |
 | `streaming` | 「正在安排{城}的行程…」 |
 | `idle_gap` | 「连接较慢，仍在生成…」 |
 | ≥20s 仍 pending | 「高峰期生成较慢…」；可建议减少天数 |
 | `failed` + `timeout` | 超时文案（天数越多越提示减少天数） |
+| `failed` + `network` | 「网络异常，请检查连接后重试」 |
+| `failed` + `auth` | 「登录已过期，请重新登录」 |
+| `failed` + `invalid_params` | 「缺少必要参数…」；重试禁用 |
 | `canceled` | 「已取消生成」+ 保留城市/天数/预算摘要 |
+| 历史详情加载中 | 「正在加载规划记录...」 |
 
 ## 鉴权与匿名合并
 
@@ -356,7 +364,17 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 ## Docker
 
-H5 镜像：Node 20 构建静态资源，Nginx 托管；`try_files` 回退 `index.html`（SPA）；静态资源 `expires 7d` + immutable。`/api/` 反代到后端服务名 `server:5000`（见 `nginx.conf`）。SSE：`proxy_buffering off`、读写超时 3600s。镜像 `HEALTHCHECK` 探测 `/`。
+多阶段构建（`Dockerfile`）：builder 为 `node:20-alpine`，依赖安装用 **`npm ci`**（需提交 `package-lock.json`）；runtime 为 **`nginx:1.27-alpine`**，拷入 `nginx.conf` 与 `dist`。`try_files` 回退 `index.html`（SPA）；静态资源 `expires 7d` + immutable。`HEALTHCHECK` 用 `wget` 探测 `/`。
+
+`/api/` 反代到后端服务名 `server:5000`（见 `nginx.conf`）。SSE 相关指令：
+
+| 指令 | 值 | 作用 |
+|------|-----|------|
+| `proxy_http_version` | `1.1` | 长连接 |
+| `proxy_buffering` | `off` | 禁反代缓冲 |
+| `proxy_cache` | `off` | 禁缓存 SSE/API |
+| `proxy_read_timeout` / `proxy_send_timeout` | `3600s` | 长流不掐断 |
+| `chunked_transfer_encoding` | `on` | 分块传输，配合流式 |
 
 ```bash
 docker build -t travel-h5 .
@@ -364,9 +382,7 @@ docker build -t travel-h5 .
 docker run --rm -p 8080:80 travel-h5
 ```
 
-`nginx.conf` 把 `/api/` 反代到 `http://server:5000`（SSE：`proxy_buffering off`，读写超时 3600s）。与后端联调的最小 Compose 见 `travel-agent-server` README「Docker」节——**后端服务名必须叫 `server`**。
-
-本地开发不必起 H5 容器：`npm run dev` + 本机后端 `:5000` 即可。
+与后端联调的最小 Compose 见 `travel-agent-server` README「Docker」节——**后端服务名必须叫 `server`**。本地开发不必起 H5 容器：`npm run dev` + 本机后端 `:5000` 即可。
 
 ## 故障排查
 
@@ -409,3 +425,7 @@ docker run --rm -p 8080:80 travel-h5
 | `/plans` 删除后仍在 | 确认对话框是否取消；成功应本地 filter；刷新仍在则查 `DELETE /plans/:id` 与 owner |
 | Markdown 变成纯文本 | `DOMPurify` 未初始化时 fail-closed；浏览器环境应有 `window` |
 | Profile 显示未登录但有 Token | `fetchMe` 失败会清会话；核对后端 `JWT_SECRET` / Token 是否过期 |
+| 控制台刷屏 `response` | 预期：`axiosRequest` 成功拦截残留 `console.log`；可删不影响逻辑 |
+| 离开 Chat 后流突然停 | 预期：`onUnmounted` abort 发送与加载请求 |
+| Docker SSE 被缓存/整包 | 查 `nginx.conf`：`proxy_buffering off`、`proxy_cache off`、`chunked_transfer_encoding on` |
+| `docker build` 缺 lockfile | builder 跑 `npm ci`，须有 `package-lock.json` |
