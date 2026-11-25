@@ -235,13 +235,17 @@ flowchart TB
 
 `useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
+**空流 / 失败占位**：`finally` 里若本轮未产生助手气泡且非用户 abort，仍会 `upsertAssistant` 一条占位——有 `failMessage` 则「抱歉，{msg}」，否则「暂时没有生成内容，请稍后再试。」；abort 不弹 toast、不补这条占位。
+
 **离开 Chat 页**：`Chat.vue` `onUnmounted` 会调用 `abortPendingRequest` + `abortLoadRequest`（并 `disposeScroll` / `disposeHistory`）。正在流式生成时直接返回/切路由 = 中止 SSE；已展示 partial 保留在内存里，但若未等 `done` 就卸载，是否与后端落库对齐取决于服务端 abort 语义（见后端 README）。
 
 无效 `/chat?id=`（详情 404/失败）：toast 后 `resetToEmptyChat`（清消息与路由 id）。
 
 `useChatScroll`（`composables/chat/useChatScroll.ts`）：距底 ≤ `BOTTOM_THRESHOLD`（80px）视为贴底并置 `stickToBottom`；用户上滑后内容更新不再自动滚。流式 chunk 经 `requestAnimationFrame` 合并为一帧最多滚一次；`scrollTop` 即时赋值（避免 `smooth` 排队误判），并在下一帧再贴一次以适配 Markdown 布局结算。强制滚底传 `{ force: true }`（如切会话）。
 
-历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+**`listRef` 契约**：滚动容器必须把 composable 返回的 `listRef` 绑到 DOM（`ref="listRef"` 且从 `useChatScroll()` 解构出同名变量）。**现状缺口**：`Chat.vue` 模板有 `ref="listRef"`，但 script 解构漏了 `listRef` → composable 内恒为 `null`，贴底 / 滚动监听静默失效。修滚动问题先查这处接线。
+
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
 
 ## 行程规划模块
 
@@ -271,11 +275,24 @@ flowchart LR
 | `usePlanLoad` | 连接超时、块空闲检测、总时长、限流倒计时、Abort |
 | `applyRecommendEvent` | 把 `meta` / `day` / `budget` / `done` 合并进局部 `TravelPlan` |
 | `classifyError` / `hints` | 错误种类与用户可读提示 |
-| `timeouts.ts` | 连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
+| `timeouts.ts` | 常量：连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
 `PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`；用户取消记为 `canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
 
-**Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。
+**超时谁会真正 abort**（`usePlanLoad.startClocks`）：
+
+| 计时 | 行为 |
+|------|------|
+| 连接 `CONNECT_TIMEOUT_MS`（12s） | **仅当**仍为 `connecting` 时 `abort` |
+| 总时长 / 历史 30s | **abort**（生成用 `totalTimeoutMs(days)`） |
+| `SLOW_TTFT_MS`（8s）→ `slow_ttft` | **只改 hint**，不掐流 |
+| `CHUNK_IDLE_MS`（15s）→ `idle_gap` | **只改 hint**，不掐流 |
+
+因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。
+
+**重试清空 partial**：`Detail` / `PlanResult` / `PlanErrorState` 的 `@retry` 都调 `loadPlan`；入口处会把 `planData = null` 再重连 SSE/REST。流式已展示的行程会先消失，属预期。
+
+**Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`（仅生成态显示「取消生成」，`show-cancel="!isHistoryView"`）；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。`PlanResult` 在 `plan.tips` / `plan.warnings` 非空时分别渲染「实用提示」「注意事项」（通常随 `done` 完整出现）。
 
 **错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 把 abort 标为 `user`，记 `canceled`，不弹超时。
 
@@ -340,7 +357,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 | 鉴权       | `utils/auth` Token 存取；拦截器注入 `Authorization`      |
 | 客户端标识 | `utils/clientId` → 请求头 `X-Client-Id`                  |
 | 多模态     | `imageCompress` → `uploadTravelImage` → `sceneHint` 加权 |
-| 内容渲染   | `marked`（GFM + `breaks`）+ `DOMPurify` → `renderMarkdown`；消毒不可用时 **fail-closed** 转义为纯文本+`<br>` |
+| 内容渲染   | `marked`（GFM + `breaks`）+ `DOMPurify` → `renderMarkdown`；渲染前先把 `\r\n` 与字面 `\\n` 规范成真换行；消毒不可用时 **fail-closed** 转义为纯文本+`<br>` |
 | 定位       | `utils/geolocation`：按需 `getUserLocation`，缓存 10min；反查失败仍返回 lat/lon |
 
 **图片压缩**（`utils/imageCompress.ts`，发送前强制走）：
@@ -360,7 +377,9 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` 仍会尝试定位。
 
-定位超时 8s，`maximumAge` / 缓存 TTL 均为 10min，并发请求合并为单次 inflight；反查走 `reverseGeocodeLocation`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。Profile 页进页调 `fetchMe` 刷新缓存用户；失败清本地会话；部分菜单项仍为「功能开发中」占位。
+定位超时 8s，`maximumAge` / 缓存 TTL 均为 10min，并发请求合并为单次 inflight；反查走 `reverseGeocodeLocation`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
+
+**Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。
 
 ## Docker
 
@@ -389,7 +408,9 @@ docker run --rm -p 8080:80 travel-h5
 | 现象 | 排查 |
 |------|------|
 | 开发时对话 / 规划卡住或中断 | 确认后端在 `:5000`；Vite proxy 超时已关，勿再套一层会缓冲 SSE 的代理 |
-| 规划页一直 connecting | 12s 连接超时；检查网络与后端 `/api/heartbeat` |
+| 规划页一直 connecting | 12s 连接超时会 abort；检查网络与后端 `/api/heartbeat` |
+| 卡在 waiting_ttft / streaming 很久 | `slow_ttft` / `idle_gap` **不** abort；要等总超时（≈`30s+days×20s`） |
+| 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
 | 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
 | 离开 Detail 后算取消而非超时 | 预期：`onUnmounted` 标 `user` abort → `canceled` |
@@ -406,7 +427,8 @@ docker run --rm -p 8080:80 travel-h5
 | 发图报 `Invalid attachment` | 附件须属当前 owner；登录后勿引用登录前匿名上传的 id，或重新上传 |
 | 上传被拒 | 仅 JPEG/PNG/WebP，≤5MB，字段名 `file`；压缩后再传（`imageCompress`） |
 | 一次选太多图 | 前端每轮最多 3 张（`MAX_ATTACHMENTS_PER_SEND`） |
-| 流式时滚不到底 / 乱跳 | 上滑后 `stickToBottom=false` 是预期；贴底阈值 80px；勿改成 `scrollIntoView({behavior:'smooth'})` |
+| 流式时滚不到底 / 乱跳 | 先查 `Chat.vue` 是否从 `useChatScroll` 解构并绑定了 `listRef`（现状漏绑则静默失效）；上滑后 `stickToBottom=false` 是预期；贴底阈值 80px；勿改成 `scrollIntoView({behavior:'smooth'})` |
+| 助手气泡挤成一行 | `renderMarkdown` 会把字面 `\\n` 转成真换行；若仍挤一行查上游是否未转义或 DOMPurify 失败走了纯文本 |
 | 有定位无城市名 | 反查 502/超时；消息仍可发送，仅缺 `city`/`displayName`；查后端出站与 Nominatim UA |
 | 浏览器不弹定位 | 仅当 `needsUserLocation` 或场景快捷入口触发；HTTPS / 本机权限需已允许 |
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
@@ -416,6 +438,7 @@ docker run --rm -p 8080:80 travel-h5
 | 进 Chat 没有上次会话 | 预期：须带 `/chat?id=` 或从历史抽屉打开；`travel-last-conversation-id` 不会自动恢复 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
+| 生成结束却出现「暂时没有生成内容」 | 预期：无助手 chunk 且非 abort 时 `finally` 补占位气泡 |
 | 生成中点历史会话无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
 | 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
 | 登出后 clientId 变了 | 预期：登出保留 `travel-client-id`；只有清站点数据才会换匿名身份 |
