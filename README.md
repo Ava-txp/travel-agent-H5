@@ -309,7 +309,7 @@ flowchart LR
 
 登录 / 注册（`api/auth.ts`）会把当前 `clientId` 一并提交；后端合并匿名会话与规划后返回 token + `mergedConversations` / `mergedPlans`。Axios 拦截器始终带上 Bearer（若有）与 `X-Client-Id`；`401` 清本地会话。登出调 `/auth/logout` 后仍清本地（网络失败也清）。REST 错误经 `api/errors.ts` 归类为 `timeout` / `rate_limited` / `network` / `auth` / `server` / `unknown`（`ApiError.kind`）。
 
-约束与后端一致：账号为大陆手机号或邮箱；密码 ≥ 6；注册可选昵称。`Login.vue` 仅根据 `mergedConversations` 提示同步会话——规划合并无单独 toast，可在「规划记录」页确认。
+约束与后端一致：账号为大陆手机号或邮箱；密码 ≥ 6；注册可选昵称（`Login.vue` 客户端先拦空账号与短密码；昵称输入框 `maxlength=20`）。`Login.vue` 仅根据 `mergedConversations` 提示同步会话——规划合并无单独 toast，可在「规划记录」页确认。`AuthResult` 类型也未声明 `mergedPlans`，即便响应带了该字段前端也会忽略。
 
 **登录回跳**：`/login?redirect=<path>`；成功后 `router.replace`，缺省 `/profile`。`Profile` 未登录时推送 `redirect=/profile`。`redirect` 须为字符串 query；当前不做 open-redirect 白名单（仅站内相对路径由调用方保证）。
 
@@ -364,7 +364,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 ## Docker
 
-多阶段构建（`Dockerfile`）：builder 为 `node:20-alpine`，依赖安装用 **`npm ci`**（需提交 `package-lock.json`）；runtime 为 **`nginx:1.27-alpine`**，拷入 `nginx.conf` 与 `dist`。`try_files` 回退 `index.html`（SPA）；静态资源 `expires 7d` + immutable。`HEALTHCHECK` 用 `wget` 探测 `/`。
+多阶段构建（`Dockerfile`）：builder 为 `node:20-alpine`，依赖安装用 **`npm ci`**（需提交 `package-lock.json`）；runtime 为 **`nginx:1.27-alpine`**，拷入 `nginx.conf` 与 `dist`。`try_files` 回退 `index.html`（SPA）；静态资源 `expires 7d` + immutable。`HEALTHCHECK`：间隔 30s / 超时 3s / 启动宽限 5s / 重试 3，用 `wget` 探测 `/`（SPA `index.html`，不是后端 `/api/heartbeat`）。
 
 `/api/` 反代到后端服务名 `server:5000`（见 `nginx.conf`）。SSE 相关指令：
 
