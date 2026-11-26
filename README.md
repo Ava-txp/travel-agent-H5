@@ -106,7 +106,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 | `/detail`  | detail  | Detail      | 行程详情         | 隐藏   |
 | `/plans`   | plans   | PlanRecords | 行程记录列表     | 隐藏   |
 
-`App.vue` 根据 `route.meta.hideTabbar` 控制底部导航显隐。**无路由鉴权守卫**——匿名可用全站；登录为可选增强（合并数据 / 个人页）。
+`App.vue` 根据 `route.meta.hideTabbar` 控制底部导航显隐；Tab 文案为「首页 / 对话 / 我的」。路由使用 **`createWebHistory`**（`import.meta.env.BASE_URL`），直链 / 刷新依赖 Nginx `try_files … /index.html`（见 Docker 节）；本地 `vite` dev 自带 history fallback。**无路由鉴权守卫**——匿名可用全站；登录为可选增强（合并数据 / 个人页）。
 
 ## API 面
 
@@ -245,7 +245,7 @@ flowchart TB
 
 **`listRef` 契约**：滚动容器必须把 composable 返回的 `listRef` 绑到 DOM（`ref="listRef"` 且从 `useChatScroll()` 解构出同名变量）。**现状缺口**：`Chat.vue` 模板有 `ref="listRef"`，但 script 解构漏了 `listRef` → composable 内恒为 `null`，贴底 / 滚动监听静默失效。修滚动问题先查这处接线。
 
-历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
 
 ## 行程规划模块
 
@@ -451,4 +451,6 @@ docker run --rm -p 8080:80 travel-h5
 | 控制台刷屏 `response` | 预期：`axiosRequest` 成功拦截残留 `console.log`；可删不影响逻辑 |
 | 离开 Chat 后流突然停 | 预期：`onUnmounted` abort 发送与加载请求 |
 | Docker SSE 被缓存/整包 | 查 `nginx.conf`：`proxy_buffering off`、`proxy_cache off`、`chunked_transfer_encoding on` |
+| Docker 下刷新 `/chat` / `/detail` 404 | 须走 SPA：`try_files $uri $uri/ /index.html`；勿只反代 `/api` 而把前端静态配成纯文件 |
+| 历史长按菜单被裁切 / 点不到 | 菜单应 Teleport 到 `body`；若改回抽屉内渲染会被 `overflow` 裁掉 |
 | `docker build` 缺 lockfile | builder 跑 `npm ci`，须有 `package-lock.json` |
