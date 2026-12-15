@@ -152,7 +152,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 | 字段 | 用法 |
 |------|------|
-| `title?` | 重命名；前端先 trim，空串本地拦截；后端再截断至 40 字 |
+| `title?` | 重命名；前端先 trim，空串本地拦截；输入框 `maxlength=40`，后端再截断至 40 字 |
 | `pinned?` | 置顶 / 取消置顶；`useChatHistory.togglePinConversation` 取反后写回 |
 
 列表：服务端已按 `pinned DESC, updatedAt DESC`；抽屉打开后 `sortConversations` 再排一次（同规则）。摘要含 `preview`（最近消息文本或 `[图片]`）。
@@ -277,7 +277,7 @@ flowchart LR
 | `classifyError` / `hints` | 错误种类与用户可读提示 |
 | `timeouts.ts` | 常量：连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
-`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`；用户取消记为 `canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
+`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。用户点「取消生成」时 `cancelLoad` → `loadState = failed` + `errorKind = canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
 
 **超时谁会真正 abort**（`usePlanLoad.startClocks`）：
 
@@ -294,7 +294,7 @@ flowchart LR
 
 **Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`（仅生成态显示「取消生成」，`show-cancel="!isHistoryView"`）；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。`PlanResult` 在 `plan.tips` / `plan.warnings` 非空时分别渲染「实用提示」「注意事项」（通常随 `done` 完整出现）。
 
-**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 把 abort 标为 `user`，记 `canceled`，不弹超时。
+**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 只把 `abortCause` 标为 `user` 并 abort（catch 直接 return），**不**写 `failed`/`canceled`（组件已卸载）；显式「取消生成」才会落到 `errorKind = canceled`。
 
 **加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化；实现：`composables/plan/hints.ts`）：
 
@@ -311,7 +311,7 @@ flowchart LR
 | `failed` + `network` | 「网络异常，请检查连接后重试」 |
 | `failed` + `auth` | 「登录已过期，请重新登录」 |
 | `failed` + `invalid_params` | 「缺少必要参数…」；重试禁用 |
-| `canceled` | 「已取消生成」+ 保留城市/天数/预算摘要 |
+| `failed` + `errorKind=canceled` | 「已取消生成」+ 保留城市/天数/预算摘要 |
 | 历史详情加载中 | 「正在加载规划记录...」 |
 
 ## 鉴权与匿名合并
@@ -413,7 +413,7 @@ docker run --rm -p 8080:80 travel-h5
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
 | 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
-| 离开 Detail 后算取消而非超时 | 预期：`onUnmounted` 标 `user` abort → `canceled` |
+| 离开 Detail 后算取消而非超时 | 预期：`onUnmounted` 标 `user` abort，catch 直接 return（不落 timeout）；显式取消才写 `errorKind=canceled` |
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
 | 登录态丢失 | Axios 收到 `401` 会清本地 Token；核对后端 `JWT_SECRET` |
@@ -434,7 +434,7 @@ docker run --rm -p 8080:80 travel-h5
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
 | 点开记录无详情 | `fetchPlanDetail` 404：记录属其他 owner，或匿名/登录身份切换后 client 不一致 |
 | 置顶后顺序乱 | 前端与后端均为置顶优先 + `updatedAt` 降序；刷新抽屉会重新 `fetchConversations` |
-| 重命名失败 | 空标题本地拦截；后端空串 400；超长由服务端截到 40 字 |
+| 重命名失败 | 空标题本地拦截；输入框 maxlength=40；后端空串 400；超长由服务端截到 40 字 |
 | 进 Chat 没有上次会话 | 预期：须带 `/chat?id=` 或从历史抽屉打开；`travel-last-conversation-id` 不会自动恢复 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
