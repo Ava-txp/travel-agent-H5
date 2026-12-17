@@ -195,7 +195,8 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 - REST `timeout: 120000`（120s）
 - 请求拦截：注入 `Authorization: Bearer <token>`、`X-Client-Id`
 - 成功拦截：**HTTP status 必须 `=== 200`**（其它 2xx 也会当失败），且 body `status` 缺省或为 `ok`
-- 失败映射（`ApiError.fromStatus`）：`429`→`rate_limited`；`401`→`auth`（并 `clearAuthSession`）；`408`/`504`→`timeout`；`≥500`→`server`；其余 `unknown`
+- 失败映射（`ApiError.fromStatus`）：`429`→`rate_limited`；`401`→`auth`；`408`/`504`→`timeout`；`≥500`→`server`；其余 `unknown`（**不**清本地会话）
+- Axios 响应拦截器在 HTTP `401` 时额外调用 `clearAuthSession`；SSE 的 `fetch` 路径（chat / recommend）即使拿到 `401`/`auth` 也**不会**清 Token
 - 成功分支现有调试残留：`console.log("response", response)`（`axiosRequest.ts`）；联调噪音来源，上线前可删，不影响错误映射
 
 开发代理（`vite.config.ts`）：`/api` → `http://localhost:5000`，`timeout` / `proxyTimeout` 为 `0`，避免长 SSE 被 Vite 掐断。Chat SSE 错误多为原始 `Error`（无 `ApiError.kind`）；规划 SSE 才映射 `RATE_LIMITED` / `PARSE_FAILED`。
@@ -277,7 +278,7 @@ flowchart LR
 | `classifyError` / `hints` | 错误种类与用户可读提示 |
 | `timeouts.ts` | 常量：连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
-`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。用户点「取消生成」时 `cancelLoad` → `loadState = failed` + `errorKind = canceled`。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
+`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。`cancelLoad` → `loadState = failed` + `errorKind = canceled`；触发源包括「取消生成」按钮，以及 Detail 导航「返回」里的 `goBack()`（先 `cancelLoad` 再 `router.back`）。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
 
 **超时谁会真正 abort**（`usePlanLoad.startClocks`）：
 
@@ -294,7 +295,7 @@ flowchart LR
 
 **Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`（仅生成态显示「取消生成」，`show-cancel="!isHistoryView"`）；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。`PlanResult` 在 `plan.tips` / `plan.warnings` 非空时分别渲染「实用提示」「注意事项」（通常随 `done` 完整出现）。
 
-**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。缺 query 参数进 Detail → `invalid_params`（不可重试）。离开页面 `onUnmounted` 只把 `abortCause` 标为 `user` 并 abort（catch 直接 return），**不**写 `failed`/`canceled`（组件已卸载）；显式「取消生成」才会落到 `errorKind = canceled`。
+**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。HTTP 非 2xx（含 `401`）经 `apiErrorFromResponse` → `ApiError.kind`（`401`→`auth`），**不**调用 `clearAuthSession`。缺 query 参数进 Detail → `invalid_params`（不可重试）。纯卸载（`onUnmounted`，如系统返回键未走 `goBack`）只把 `abortCause` 标为 `user` 并 abort（catch 直接 return），**不**写 `failed`/`canceled`；「取消生成」与 Detail `goBack()` 会先 `cancelLoad` → `errorKind = canceled`。
 
 **加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化；实现：`composables/plan/hints.ts`）：
 
@@ -413,10 +414,10 @@ docker run --rm -p 8080:80 travel-h5
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
 | 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
-| 离开 Detail 后算取消而非超时 | 预期：`onUnmounted` 标 `user` abort，catch 直接 return（不落 timeout）；显式取消才写 `errorKind=canceled` |
+| 离开 Detail 后算取消而非超时 | 预期：导航「返回」走 `goBack`→`cancelLoad`→`errorKind=canceled`；纯 `onUnmounted` abort 不落 `failed`/`canceled`（也不落 timeout） |
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
-| 登录态丢失 | Axios 收到 `401` 会清本地 Token；核对后端 `JWT_SECRET` |
+| 登录态丢失 | 仅 Axios 拦截器在 HTTP `401` 时清 Token；SSE `fetch` 401 不会清；核对后端 `JWT_SECRET` |
 | 登录后看不到匿名会话 / 规划 | 确认注册登录请求带了同一 `travel-client-id`；换浏览器或清 localStorage 会丢匿名侧数据 |
 | 登录 toast 只提会话、规划却已在 | 预期行为：UI 只读 `mergedConversations`；`mergedPlans` 仍由后端合并，打开规划记录页核对 |
 | 登录后跳错页 | 检查 `?redirect=`；缺省进 `/profile`；Profile 入口会带 `redirect=/profile` |
