@@ -246,7 +246,7 @@ flowchart TB
 
 **`listRef` 契约**：滚动容器必须把 composable 返回的 `listRef` 绑到 DOM（`ref="listRef"` 且从 `useChatScroll()` 解构出同名变量）。**现状缺口**：`Chat.vue` 模板有 `ref="listRef"`，但 script 解构漏了 `listRef` → composable 内恒为 `null`，贴底 / 滚动监听静默失效。修滚动问题先查这处接线。
 
-历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中点选其它会话** 会 toast「请先停止当前生成」并拒绝切换；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中**点选其它会话或点「新对话」都会 toast「请先停止当前生成」并拒绝；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
 
 ## 行程规划模块
 
@@ -278,18 +278,18 @@ flowchart LR
 | `classifyError` / `hints` | 错误种类与用户可读提示 |
 | `timeouts.ts` | 常量：连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
-`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。`cancelLoad` → `loadState = failed` + `errorKind = canceled`；触发源包括「取消生成」按钮，以及 Detail 导航「返回」里的 `goBack()`（先 `cancelLoad` 再 `router.back`）。历史详情硬超时 **30s**；生成路径用 `totalTimeoutMs(days)`。
+`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。`cancelLoad` → `loadState = failed` + `errorKind = canceled`；触发源包括「取消生成」按钮，以及 Detail 导航「返回」里的 `goBack()`（先 `cancelLoad` 再 `router.back`）。生成路径用 `totalTimeoutMs(days)`；历史路径虽传入总时长 **30s**，但 `loadHistory`（REST）在成功前**不会**离开 `connecting`（无 `stage` 事件），故会被连接超时 **12s** 先 abort——30s 总时长对历史详情实际不可达。
 
 **超时谁会真正 abort**（`usePlanLoad.startClocks`）：
 
 | 计时 | 行为 |
 |------|------|
-| 连接 `CONNECT_TIMEOUT_MS`（12s） | **仅当**仍为 `connecting` 时 `abort` |
-| 总时长 / 历史 30s | **abort**（生成用 `totalTimeoutMs(days)`） |
+| 连接 `CONNECT_TIMEOUT_MS`（12s） | **仅当**仍为 `connecting` 时 `abort`（含历史详情：成功前一直 `connecting`） |
+| 总时长 | **abort**（生成用 `totalTimeoutMs(days)`；历史虽设 30s，通常已先被 12s 连接超时打断） |
 | `SLOW_TTFT_MS`（8s）→ `slow_ttft` | **只改 hint**，不掐流 |
 | `CHUNK_IDLE_MS`（15s）→ `idle_gap` | **只改 hint**，不掐流 |
 
-因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。
+因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。历史详情卡住则按 **12s** 连接超时失败。
 
 **重试清空 partial**：`Detail` / `PlanResult` / `PlanErrorState` 的 `@retry` 都调 `loadPlan`；入口处会把 `planData = null` 再重连 SSE/REST。流式已展示的行程会先消失，属预期。
 
@@ -410,6 +410,7 @@ docker run --rm -p 8080:80 travel-h5
 |------|------|
 | 开发时对话 / 规划卡住或中断 | 确认后端在 `:5000`；Vite proxy 超时已关，勿再套一层会缓冲 SSE 的代理 |
 | 规划页一直 connecting | 12s 连接超时会 abort；检查网络与后端 `/api/heartbeat` |
+| `/detail?id=` 历史详情约 12s 失败 | 预期：历史 REST 成功前 `loadState` 一直是 `connecting`，先触发 12s 连接超时（不是文案里的 30s 总时长） |
 | 卡在 waiting_ttft / streaming 很久 | `slow_ttft` / `idle_gap` **不** abort；要等总超时（≈`30s+days×20s`） |
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
@@ -440,7 +441,7 @@ docker run --rm -p 8080:80 travel-h5
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
 | 生成结束却出现「暂时没有生成内容」 | 预期：无助手 chunk 且非 abort 时 `finally` 补占位气泡 |
-| 生成中点历史会话无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
+| 生成中点历史会话 / 「新对话」无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
 | 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
 | 登出后 clientId 变了 | 预期：登出保留 `travel-client-id`；只有清站点数据才会换匿名身份 |
 | 选图后很久才可发 | 预期：选图即上传；等 `ready` 再发，不是点发送才上传 |
