@@ -160,7 +160,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 **SSE（原生 `fetch`）**
 
 - `streamTravelRecommend` → `POST /api/travel/recommend`，经公共 **`consumeSseJson`（`api/sse.ts`）**  
-  事件：`stage` / `meta` / `day` / `budget` / `done` / `error`（限流带 `retryAfter`）。首个 `stage` 会把 `usePlanLoad` 从 `connecting` 推进到 `waiting_ttft`。
+  事件：`stage` / `meta` / `day` / `budget` / `done` / `error`（限流带 `retryAfter`）。`stage` → `connecting` 升为 `waiting_ttft`；若首个可合并事件是 `meta`/`day`/`budget`（跳过 `stage`），则**直接**进 `streaming`（仍会清掉连接计时器）。
 - `streamTravelChat` → `POST /api/travel/chat`，**自建 ReadableStream 解析**（**不**走 `api/sse.ts`）  
   按 SSE 回调 `chunk`；可传 `conversationId` 续聊，省略则后端新建并在 `done` 中回传 id。`done.content` 兼容对象 `{ conversationId, content, usage? }` 或纯字符串；仅当尚无 chunk 文本时才用 `content` 回填。
 
@@ -170,7 +170,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 |------|------|
 | `attachments` | `{ id, type: "image" }[]`，最多 3 |
 | `sceneHint` | `spot_sign` / `ticket_itinerary` / `food_menu` |
-| `location` | `{ lat, lon, accuracy?, city?, displayName? }`；仅在 `needsUserLocation` 或场景入口触发定位后附带 |
+| `location` | `{ lat, lon, accuracy?, city?, displayName? }`；仅在 `needsUserLocation(text)`，或 **已有附件且** `sceneNeedsLocation(sceneHint)` 时尝试定位后附带 |
 
 `lat`/`lon` 为数字才会被后端接受；`city`/`displayName` 来自前端 `reverseGeocodeLocation`，失败时仍可只传坐标（后端可能再逆地理一次，失败 soft-fail）。
 
@@ -234,7 +234,9 @@ flowchart TB
 
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
-`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+**生成中切会话不对称**：抽屉点选其它会话 / 「新对话」在 `sending` 时会 toast「请先停止当前生成」并拒绝；但路由 `/chat?id=` 变化（浏览器前进后退、深链）走 `loadConversation`，会 **`abortSending()`** 再加载目标会话——与离开页面的 unmount abort 同类，不会被抽屉那道闸拦住。
+
+`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。注意：「停止」只 abort 聊天 SSE；若仍在 `getUserLocation`（Composer「正在获取位置…」），定位 Promise **不会**被取消，需等 GPS/反查结束后才退出 `locating`。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
 **空流 / 失败占位**：`finally` 里若本轮未产生助手气泡且非用户 abort，仍会 `upsertAssistant` 一条占位——有 `failMessage` 则「抱歉，{msg}」，否则「暂时没有生成内容，请稍后再试。」；abort 不弹 toast、不补这条占位。
 
@@ -246,7 +248,7 @@ flowchart TB
 
 **`listRef` 契约**：滚动容器必须把 composable 返回的 `listRef` 绑到 DOM（`ref="listRef"` 且从 `useChatScroll()` 解构出同名变量）。**现状缺口**：`Chat.vue` 模板有 `ref="listRef"`，但 script 解构漏了 `listRef` → composable 内恒为 `null`，贴底 / 滚动监听静默失效。修滚动问题先查这处接线。
 
-历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入，Enter 提交 / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中**点选其它会话或点「新对话」都会 toast「请先停止当前生成」并拒绝；顶栏「历史」按钮亦 `:disabled="sending"`。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入：**Enter 或 blur 提交** / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中**点选其它会话或点「新对话」都会 toast「请先停止当前生成」并拒绝；顶栏「历史」按钮亦 `:disabled="sending"`（路由 `id` 变化仍会 abort，见上）。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
 
 ## 行程规划模块
 
@@ -278,7 +280,7 @@ flowchart LR
 | `classifyError` / `hints` | 错误种类与用户可读提示 |
 | `timeouts.ts` | 常量：连接 12s、块空闲 15s、首包慢 8s；总超时 ≈ `30s + days×20s` |
 
-`PlanLoadState`：`connecting` → `waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。`cancelLoad` → `loadState = failed` + `errorKind = canceled`；触发源包括「取消生成」按钮，以及 Detail 导航「返回」里的 `goBack()`（先 `cancelLoad` 再 `router.back`）。生成路径用 `totalTimeoutMs(days)`；历史路径虽传入总时长 **30s**，但 `loadHistory`（REST）在成功前**不会**离开 `connecting`（无 `stage` 事件），故会被连接超时 **12s** 先 abort——30s 总时长对历史详情实际不可达。
+`PlanLoadState`：常见路径 `connecting` →（`stage`）`waiting_ttft` / `slow_ttft` → `streaming` / `idle_gap` → `success` | `failed` | `rate_limited`（**无** `canceled` 态）。也可 `connecting` →（首个 `meta`/`day`/`budget`）直接 `streaming`，**跳过** TTFT hint 阶段；此时连接 12s 计时器已因离开 `connecting` 失效。`cancelLoad` → `loadState = failed` + `errorKind = canceled`；触发源包括「取消生成」按钮，以及 Detail 导航「返回」里的 `goBack()`（先 `cancelLoad` 再 `router.back`）。生成路径用 `totalTimeoutMs(days)`；历史路径虽传入总时长 **30s**，但 `loadHistory`（REST）在成功前**不会**离开 `connecting`（无 `stage` 事件），故会被连接超时 **12s** 先 abort——30s 总时长对历史详情实际不可达。
 
 **超时谁会真正 abort**（`usePlanLoad.startClocks`）：
 
@@ -286,10 +288,10 @@ flowchart LR
 |------|------|
 | 连接 `CONNECT_TIMEOUT_MS`（12s） | **仅当**仍为 `connecting` 时 `abort`（含历史详情：成功前一直 `connecting`） |
 | 总时长 | **abort**（生成用 `totalTimeoutMs(days)`；历史虽设 30s，通常已先被 12s 连接超时打断） |
-| `SLOW_TTFT_MS`（8s）→ `slow_ttft` | **只改 hint**，不掐流 |
+| `SLOW_TTFT_MS`（8s）→ `slow_ttft` | **只改 hint**，不掐流；仅停留在 `waiting_ttft`/`slow_ttft` 时有意义 |
 | `CHUNK_IDLE_MS`（15s）→ `idle_gap` | **只改 hint**，不掐流 |
 
-因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。历史详情卡住则按 **12s** 连接超时失败。
+因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。历史详情卡住则按 **12s** 连接超时失败。若首包直接是 `meta`/`day`，用户可能看不到「检索景点…」类 TTFT 文案，属预期。
 
 **重试清空 partial**：`Detail` / `PlanResult` / `PlanErrorState` 的 `@retry` 都调 `loadPlan`；入口处会把 `planData = null` 再重连 SSE/REST。流式已展示的行程会先消失，属预期。
 
@@ -345,7 +347,7 @@ Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块：
 
 **常见问题**（`CHAT_FAQS`）：四条文案芯片（北京景点 / 上海美食 / 成都三日游 / 旅行保险）；点击 `faqClick` → 直接当用户问题发送，**不**带 `sceneHint`。
 
-`useChatSend`：选快捷入口 → 设 `sceneHint` + 预填草稿，并 toast「请添加图片后发送」；发消息前可压缩上传图片；`spot_sign` / `food_menu` 默认尝试附带定位。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
+`useChatSend`：选快捷入口 → 设 `sceneHint` + 预填草稿，并 toast「请添加图片后发送」；发消息前可压缩上传图片；`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
 
 **待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer 禁用发送（toast「图片上传中，请稍候」）；存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
 
@@ -359,7 +361,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 | 客户端标识 | `utils/clientId` → 请求头 `X-Client-Id`                  |
 | 多模态     | `imageCompress` → `uploadTravelImage` → `sceneHint` 加权 |
 | 内容渲染   | `marked`（GFM + `breaks`）+ `DOMPurify` → `renderMarkdown`；渲染前先把 `\r\n` 与字面 `\\n` 规范成真换行；消毒不可用时 **fail-closed** 转义为纯文本+`<br>` |
-| 定位       | `utils/geolocation`：按需 `getUserLocation`，缓存 10min；反查失败仍返回 lat/lon |
+| 定位       | `utils/geolocation`：按需 `getUserLocation`；GPS 超时 8s；反查走 Axios（默认 120s）；缓存 10min；GPS 失败可回退过期缓存 |
 
 **图片压缩**（`utils/imageCompress.ts`，发送前强制走）：
 
@@ -376,9 +378,9 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 - 文案匹配「附近 / 当前位置 / 当地 / 这附近」等显式意图；或
 - 问天气/出行类（天气、下雨、穿衣、适不适合出门等）且**未**命中内置城市名正则（含国内省会/热门城 + 东京/首尔/曼谷等常见出境城）
 
-点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` 仍会尝试定位。
+点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
 
-定位超时 8s，`maximumAge` / 缓存 TTL 均为 10min，并发请求合并为单次 inflight；反查走 `reverseGeocodeLocation`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
+**定位预算拆分**：浏览器 GPS `timeout` / `GEO_TIMEOUT_MS` 为 **8s**；`maximumAge` 与内存缓存 TTL 均为 10min；并发合并为单次 inflight。成功拿到坐标后 `enrichWithCity` → `reverseGeocodeLocation`（Axios，**默认 120s**，无更短超时），故「正在获取位置…」可能远超 8s。GPS 抛错时 `getUserLocation` 仍可能 `return cached`——**即使缓存已过 TTL**——表现成短暂「错城市」；完全无缓存则返回 `null`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
 
 **Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。
 
@@ -411,6 +413,7 @@ docker run --rm -p 8080:80 travel-h5
 | 开发时对话 / 规划卡住或中断 | 确认后端在 `:5000`；Vite proxy 超时已关，勿再套一层会缓冲 SSE 的代理 |
 | 规划页一直 connecting | 12s 连接超时会 abort；检查网络与后端 `/api/heartbeat` |
 | `/detail?id=` 历史详情约 12s 失败 | 预期：历史 REST 成功前 `loadState` 一直是 `connecting`，先触发 12s 连接超时（不是文案里的 30s 总时长） |
+| 没看到「检索景点…」就直接出行程 | 预期：首个可合并事件若是 `meta`/`day`/`budget`，会跳过 `waiting_ttft` 直接 `streaming` |
 | 卡在 waiting_ttft / streaming 很久 | `slow_ttft` / `idle_gap` **不** abort；要等总超时（≈`30s+days×20s`） |
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
@@ -432,7 +435,10 @@ docker run --rm -p 8080:80 travel-h5
 | 流式时滚不到底 / 乱跳 | 先查 `Chat.vue` 是否从 `useChatScroll` 解构并绑定了 `listRef`（现状漏绑则静默失效）；上滑后 `stickToBottom=false` 是预期；贴底阈值 80px；勿改成 `scrollIntoView({behavior:'smooth'})` |
 | 助手气泡挤成一行 | `renderMarkdown` 会把字面 `\\n` 转成真换行；若仍挤一行查上游是否未转义或 DOMPurify 失败走了纯文本 |
 | 有定位无城市名 | 反查 502/超时；消息仍可发送，仅缺 `city`/`displayName`；查后端出站与 Nominatim UA |
-| 浏览器不弹定位 | 仅当 `needsUserLocation` 或场景快捷入口触发；HTTPS / 本机权限需已允许 |
+| 「正在获取位置」远超 8s / 点停止仍转圈 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation` |
+| 定位失败却带了旧城市 | 预期：GPS 失败可回退过期 `cached`；`force` 刷新或清页后再试 |
+| 浏览器不弹定位 | 文案须命中 `needsUserLocation`，或场景入口 **且已有附件**；HTTPS / 本机权限需已允许 |
+| 场景入口纯文本不带定位 | 预期：`sceneNeedsLocation` 还要求 `attachments.length > 0` |
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
 | 点开记录无详情 | `fetchPlanDetail` 404：记录属其他 owner，或匿名/登录身份切换后 client 不一致 |
 | 置顶后顺序乱 | 前端与后端均为置顶优先 + `updatedAt` 降序；刷新抽屉会重新 `fetchConversations` |
@@ -442,6 +448,8 @@ docker run --rm -p 8080:80 travel-h5
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
 | 生成结束却出现「暂时没有生成内容」 | 预期：无助手 chunk 且非 abort 时 `finally` 补占位气泡 |
 | 生成中点历史会话 / 「新对话」无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
+| 生成中浏览器后退切到别的 `/chat?id=` 流断了 | 预期：路由 `id` 变化走 `loadConversation`→`abortSending`，抽屉闸拦不住 |
+| 重命名点别处就提交了 | 预期：行内输入 **blur** 与 Enter 一样 `commitInlineRename`；Esc 才取消 |
 | 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
 | 登出后 clientId 变了 | 预期：登出保留 `travel-client-id`；只有清站点数据才会换匿名身份 |
 | 选图后很久才可发 | 预期：选图即上传；等 `ready` 再发，不是点发送才上传 |
