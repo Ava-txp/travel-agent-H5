@@ -119,7 +119,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 | 字段 | 说明 |
 |------|------|
 | `token` / `user` | JWT 与公开用户信息；`persist` 写入 localStorage |
-| `mergedConversations` | 本次合并的匿名会话数；`Login.vue` 大于 0 时 toast「已同步 N 个会话」 |
+| `mergedConversations` | 本次合并的匿名会话数；`Login.vue` 大于 0 时 toast「登录成功，已同步 N 个会话」（注册合并同文案） |
 | `mergedPlans` | 后端同样返回；**前端 `AuthResult` 未声明、UI 未展示**，但规划仍会合并进账号 |
 
 `fetchMe` → `GET /auth/me`；`logout` 调 `POST /auth/logout` 后无论成败都 `clearAuthSession`。`clearAuthSession` **只清** `travel-auth-token` / `travel-auth-user`，**保留** `travel-client-id`（以及可能残留的 `travel-last-conversation-id`），以便登出后匿名身份连续。
@@ -152,7 +152,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 | 字段 | 用法 |
 |------|------|
-| `title?` | 重命名；前端先 trim，空串本地拦截；输入框 `maxlength=40`，后端再截断至 40 字 |
+| `title?` | 重命名；前端先 trim，空串本地拦截；输入框 `maxlength=40`；后端超长为 `slice(0, 40) + "…"`（落库最长 41 字符） |
 | `pinned?` | 置顶 / 取消置顶；`useChatHistory.togglePinConversation` 取反后写回 |
 
 列表：服务端已按 `pinned DESC, updatedAt DESC`；抽屉打开后 `sortConversations` 再排一次（同规则）。摘要含 `preview`（最近消息文本或 `[图片]`）。
@@ -236,7 +236,7 @@ flowchart TB
 
 **生成中切会话不对称**：抽屉点选其它会话 / 「新对话」在 `sending` 时会 toast「请先停止当前生成」并拒绝；但路由 `/chat?id=` 变化（浏览器前进后退、深链）走 `loadConversation`，会 **`abortSending()`** 再加载目标会话——与离开页面的 unmount abort 同类，不会被抽屉那道闸拦住。
 
-`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。注意：「停止」只 abort 聊天 SSE；若仍在 `getUserLocation`（Composer「正在获取位置…」），定位 Promise **不会**被取消，需等 GPS/反查结束后才退出 `locating`。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」只 abort 已挂起的 controller；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
 **空流 / 失败占位**：`finally` 里若本轮未产生助手气泡且非用户 abort，仍会 `upsertAssistant` 一条占位——有 `failMessage` 则「抱歉，{msg}」，否则「暂时没有生成内容，请稍后再试。」；abort 不弹 toast、不补这条占位。
 
@@ -321,13 +321,15 @@ flowchart LR
 
 | 本地键 | 用途 |
 |--------|------|
-| `travel-client-id` | 稳定 `X-Client-Id`（`utils/clientId`，首次 `randomUUID`） |
+| `travel-client-id` | 稳定 `X-Client-Id`（`utils/clientId`；优先 `crypto.randomUUID`，不可用时回退 `client-${Date.now()}-…`） |
 | `travel-auth-token` / `travel-auth-user` | JWT 与用户缓存（`utils/auth`） |
 | `travel-last-conversation-id` | 绑定会话时写入；**当前 UI 不读它恢复**，恢复靠 `/chat?id=` |
 
 本地 `AuthUser`（`utils/auth.ts`）：`{ id, account, nickname, createdAt }`，来自登录/注册/`fetchMe` 的公开 `user`，**不是** JWT payload（JWT 仅 `sub`/`account`）。
 
 登录 / 注册（`api/auth.ts`）会把当前 `clientId` 一并提交；后端合并匿名会话与规划后返回 token + `mergedConversations` / `mergedPlans`。Axios 拦截器始终带上 Bearer（若有）与 `X-Client-Id`；`401` 清本地会话。登出调 `/auth/logout` 后仍清本地（网络失败也清）。REST 错误经 `api/errors.ts` 归类为 `timeout` / `rate_limited` / `network` / `auth` / `server` / `unknown`（`ApiError.kind`）。
+
+**旅行域不会因坏 Token 清会话**：Chat / 规划 / 上传走后端 `optionalAuth`——过期或错误 Bearer **不 401**，同一 `X-Client-Id` 改查匿名切片（列表像被清空），本地仍显示已登录，Axios 也不会 `clearAuthSession`。规划页「登录已过期」文案因此很难出现。只有 `GET /auth/me`（Profile `fetchMe`）会 401 并清会话；排障先打开「我的」或核 `/api/auth/me`。
 
 约束与后端一致：账号为大陆手机号或邮箱；密码 ≥ 6；注册可选昵称（`Login.vue` 客户端先拦空账号与短密码；昵称输入框 `maxlength=20`）。`Login.vue` 仅根据 `mergedConversations` 提示同步会话——规划合并无单独 toast，可在「规划记录」页确认。`AuthResult` 类型也未声明 `mergedPlans`，即便响应带了该字段前端也会忽略。
 
@@ -398,6 +400,8 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 | `proxy_read_timeout` / `proxy_send_timeout` | `3600s` | 长流不掐断 |
 | `chunked_transfer_encoding` | `on` | 分块传输，配合流式 |
 
+**请求体上限**：`nginx.conf` **未**设 `client_max_body_size`，Nginx 默认 **1m**。H5 压缩后允许到 5MB、后端 `MAX_UPLOAD_BYTES` 也是 5MB——Docker 下 1–5MB 的图会在反代处 **413**，本地 `npm run dev`（无这层 Nginx）却可能成功。生产请把 `/api/` 上限调到 ≥5MB（建议略留余量）。
+
 ```bash
 docker build -t travel-h5 .
 # 需与后端处于同一网络，且后端容器 / 服务名为 server
@@ -435,14 +439,17 @@ docker run --rm -p 8080:80 travel-h5
 | 流式时滚不到底 / 乱跳 | 先查 `Chat.vue` 是否从 `useChatScroll` 解构并绑定了 `listRef`（现状漏绑则静默失效）；上滑后 `stickToBottom=false` 是预期；贴底阈值 80px；勿改成 `scrollIntoView({behavior:'smooth'})` |
 | 助手气泡挤成一行 | `renderMarkdown` 会把字面 `\\n` 转成真换行；若仍挤一行查上游是否未转义或 DOMPurify 失败走了纯文本 |
 | 有定位无城市名 | 反查 502/超时；消息仍可发送，仅缺 `city`/`displayName`；查后端出站与 Nominatim UA |
-| 「正在获取位置」远超 8s / 点停止仍转圈 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation` |
-| 定位失败却带了旧城市 | 预期：GPS 失败可回退过期 `cached`；`force` 刷新或清页后再试 |
+| 「正在获取位置」远超 8s / 点停止仍转圈 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation`；定位阶段停止后本轮不 POST，会留下无回复用户气泡 |
+| 对话一直「思考中」、规划超时逻辑对不上 | 预期：chat SSE **无**客户端连接/总时长超时；首包前后端可能摘要；只能「停止」或离开页面 |
+| Docker 上传 1–5MB 图 413、本地却成功 | 预期：H5 Nginx 默认 body 1MB；需提高 `client_max_body_size` |
+| 登录态下会话/规划突然变空 | Token 过期后旅行域不 401；先开「我的」触发 `fetchMe` 清会话，或核 `/api/auth/me` |
+| 定位失败却带了旧城市 | 预期：GPS 失败可回退过期 `cached`；`getUserLocation({ force })` 存在但 UI 未暴露，只能刷新/重开页清内存缓存 |
 | 浏览器不弹定位 | 文案须命中 `needsUserLocation`，或场景入口 **且已有附件**；HTTPS / 本机权限需已允许 |
 | 场景入口纯文本不带定位 | 预期：`sceneNeedsLocation` 还要求 `attachments.length > 0` |
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
 | 点开记录无详情 | `fetchPlanDetail` 404：记录属其他 owner，或匿名/登录身份切换后 client 不一致 |
 | 置顶后顺序乱 | 前端与后端均为置顶优先 + `updatedAt` 降序；刷新抽屉会重新 `fetchConversations` |
-| 重命名失败 | 空标题本地拦截；输入框 maxlength=40；后端空串 400；超长由服务端截到 40 字 |
+| 重命名失败 | 空标题本地拦截；输入框 maxlength=40；后端空串 400；超长落库为 40 字 + `…` |
 | 进 Chat 没有上次会话 | 预期：须带 `/chat?id=` 或从历史抽屉打开；`travel-last-conversation-id` 不会自动恢复 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
