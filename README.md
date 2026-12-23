@@ -234,6 +234,8 @@ flowchart TB
 
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
+**TabBar「对话」≠ 新会话**：底栏 `to="/chat"` 会清掉 query `id`，但 `useChatConversation` 对空 id **直接 return**——Chat 若仍挂载，内存里的 `conversationId` / 消息列表不变，后续发送仍续聊旧会话。真正清空：点「新对话」、刷新 `/chat`、或离开 Chat 再进（unmount 后 remount）。`travel-last-conversation-id` 仍只写不读。
+
 **生成中切会话不对称**：抽屉点选其它会话 / 「新对话」在 `sending` 时会 toast「请先停止当前生成」并拒绝；但路由 `/chat?id=` 变化（浏览器前进后退、深链）走 `loadConversation`，会 **`abortSending()`** 再加载目标会话——与离开页面的 unmount abort 同类，不会被抽屉那道闸拦住。
 
 `useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」只 abort 已挂起的 controller；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
@@ -382,6 +384,8 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
 
+**芯片 vs 请求体**：首次定位成功后 `userLocation` 会留在 Composer 芯片上（不自动清）；但请求是否带 `location` 仍按上表每轮重算——普通闲聊即使芯片还在，body 也可能不含坐标。
+
 **定位预算拆分**：浏览器 GPS `timeout` / `GEO_TIMEOUT_MS` 为 **8s**；`maximumAge` 与内存缓存 TTL 均为 10min；并发合并为单次 inflight。成功拿到坐标后 `enrichWithCity` → `reverseGeocodeLocation`（Axios，**默认 120s**，无更短超时），故「正在获取位置…」可能远超 8s。GPS 抛错时 `getUserLocation` 仍可能 `return cached`——**即使缓存已过 TTL**——表现成短暂「错城市」；完全无缓存则返回 `null`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
 
 **Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。
@@ -425,7 +429,7 @@ docker run --rm -p 8080:80 travel-h5
 | 离开 Detail 后算取消而非超时 | 预期：导航「返回」走 `goBack`→`cancelLoad`→`errorKind=canceled`；纯 `onUnmounted` abort 不落 `failed`/`canceled`（也不落 timeout） |
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
-| 登录态丢失 | 仅 Axios 拦截器在 HTTP `401` 时清 Token；SSE `fetch` 401 不会清；核对后端 `JWT_SECRET` |
+| 登录态丢失 | Axios HTTP `401` 会清 Token；**Profile `fetchMe` 任意失败**（网络/超时/5xx）也会 `clearAuthSession`；`logout()` finally 同样清。SSE `fetch` 401 **不会**清；核对后端 `JWT_SECRET` / 网络 |
 | 登录后看不到匿名会话 / 规划 | 确认注册登录请求带了同一 `travel-client-id`；换浏览器或清 localStorage 会丢匿名侧数据 |
 | 登录 toast 只提会话、规划却已在 | 预期行为：UI 只读 `mergedConversations`；`mergedPlans` 仍由后端合并，打开规划记录页核对 |
 | 登录后跳错页 | 检查 `?redirect=`；缺省进 `/profile`；Profile 入口会带 `redirect=/profile` |
@@ -451,6 +455,8 @@ docker run --rm -p 8080:80 travel-h5
 | 置顶后顺序乱 | 前端与后端均为置顶优先 + `updatedAt` 降序；刷新抽屉会重新 `fetchConversations` |
 | 重命名失败 | 空标题本地拦截；输入框 maxlength=40；后端空串 400；超长落库为 40 字 + `…` |
 | 进 Chat 没有上次会话 | 预期：须带 `/chat?id=` 或从历史抽屉打开；`travel-last-conversation-id` 不会自动恢复 |
+| 从 `/chat?id=` 点底栏「对话」像新开页却仍续旧聊 | 预期：TabBar 只清 query；Chat 未卸载时内存会话仍在；要空聊用「新对话」或刷新 |
+| 芯片还显示城市，请求却无 location | 预期：芯片粘滞；body 只在 `needsUserLocation` / 有附件+场景入口时带上 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
 | 生成结束却出现「暂时没有生成内容」 | 预期：无助手 chunk 且非 abort 时 `finally` 补占位气泡 |
