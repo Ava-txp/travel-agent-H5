@@ -146,6 +146,8 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 `title` 由后端派生（`{city}行程规划 · {days}天`）。`PlanRecords` 点进详情走 `/detail?id=` → `usePlanLoad` 读 `fetchPlanDetail`（不再 SSE）。生成规划时需带同一 `X-Client-Id`，否则 `done` 可能无 `id`、记录列表为空。
 
+**生成成功不写 `?id=`**：与 Chat 首轮 `done` → `bindConversationId` 写回 `/chat?id=` 不对称——规划页地址栏仍是 `/detail?city&budget&days`。刷新当前页会按参数**再跑一轮 SSE**，不是读已落库记录。已保存的规划只在「规划记录」里点开 `/detail?id=`。`Detail` 只在 `onMounted` 调 `loadPlan`，同一组件实例上改 query 也不会重载。
+
 **规划记录页**（`PlanRecords.vue`）：进页 `fetchPlans`；离开 `onUnmounted` 会 abort 列表请求（避免卸载后 toast）。删除走 `showConfirmDialog` → `deletePlan` → 本地 filter；返回优先 `history.back()`，无历史则 `/`。
 
 **会话 PATCH**（`updateConversation` → `PATCH /travel/conversations/:id`）：
@@ -155,7 +157,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 | `title?` | 重命名；前端先 trim，空串本地拦截；输入框 `maxlength=40`；后端超长为 `slice(0, 40) + "…"`（落库最长 41 字符） |
 | `pinned?` | 置顶 / 取消置顶；`useChatHistory.togglePinConversation` 取反后写回 |
 
-列表：服务端已按 `pinned DESC, updatedAt DESC`；抽屉打开后 `sortConversations` 再排一次（同规则）。摘要含 `preview`（最近消息文本或 `[图片]`）。
+列表：服务端已按 `pinned DESC, updatedAt DESC`；抽屉打开后 `sortConversations` 再排一次（同规则）。摘要含 `preview`（最近消息文本或 `[图片]`），但抽屉 UI **只渲染 `title`**——改 UI 前勿当漏绑。
 
 **SSE（原生 `fetch`）**
 
@@ -188,6 +190,8 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 **聊天 `done`**：见上；`usage`（上下文窗口统计）目前未展示。
 
 **上传**：选图时即 `compressImageFile` + `uploadTravelImage`（`addImageFiles`，**不是**点发送才上传）。multipart field `file`（Axios 须去掉默认 `Content-Type`，让浏览器带 boundary）；成功返回 `{ id, url, mime, width?, height? }`。`url` 为后端相对路径 `/api/travel/uploads/files/<id>`，经 Vite/Nginx 同源反代可读；后端对该 GET **无鉴权**且 `Cache-Control` 约一年 immutable。随后 chat 只传 `{ id, type: "image" }`（最多 3）。常见失败文案来自后端：MIME 不符、>5MB、缺 `file`、附件非当前 owner。
+
+**压缩完成前无 pending 行**：「上传中禁用发送」此时不生效。选图后立刻点发送：有文案则本轮 **不带图** 发出去，缩略图随后才出现在输入区；无文案会 toast「请输入问题或添加图片」。`MAX_ATTACHMENTS_PER_SEND=3` 只按当前数组算余量，压缩尚未入列时连点选图可以超过 3 张，后端再拒。等缩略图进入 `uploading`/`ready` 再发。`uploadTravelImage` 虽支持 `signal`，`addImageFiles` **不传**；离开 Chat / 点掉缩略图都取消不了 in-flight 压缩上传。
 
 ### HTTP 客户端 `api/axiosRequest.ts`
 
@@ -234,9 +238,15 @@ flowchart TB
 
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
+**首轮绑定只等 `done`**：`conversationId` 仅从 SSE `done` 取出后 `bindConversationId`。首条消息点「停止」或在 `done` 前离开页面：客户端 id 仍为 `null`，已展示气泡留在内存，但下一轮发送仍省略 id——后端会再建一个会话（服务端在开流前就可能已落库）。历史抽屉里会看到两条，当前页仍像同一聊。续同一条须等 `done` 写回 `?id=`，或从历史点开那条已落库会话。
+
 **TabBar「对话」≠ 新会话**：底栏 `to="/chat"` 会清掉 query `id`，但 `useChatConversation` 对空 id **直接 return**——Chat 若仍挂载，内存里的 `conversationId` / 消息列表不变，后续发送仍续聊旧会话。真正清空：点「新对话」、刷新 `/chat`、或离开 Chat 再进（unmount 后 remount）。`travel-last-conversation-id` 仍只写不读。
 
 **生成中切会话不对称**：抽屉点选其它会话 / 「新对话」在 `sending` 时会 toast「请先停止当前生成」并拒绝；但路由 `/chat?id=` 变化（浏览器前进后退、深链）走 `loadConversation`，会 **`abortSending()`** 再加载目标会话——与离开页面的 unmount abort 同类，不会被抽屉那道闸拦住。
+
+**快切会话竞态**：`loadConversation` 的 `finally` **无条件**把 `loadingHistory` 置 false、并把模块级 AbortController 置空（不像 `PlanRecords` / `usePlanLoad` 按 signal 身份判断）。快切 A→B 时，A 的 `finally` 会提前放开输入；B 的详情返回后整表赋值 `messages`，可能盖掉已插入的用户气泡。顶栏「历史」只在 `sending` 时禁用，加载中仍可再点开会话。排障「切会话后刚发的消息消失」先看这次竞态。
+
+**点选历史不清草稿**：「新对话」会 `clearSendDraft`（输入、附件、`sceneHint`）。从抽屉点选另一会话 **不会** 清草稿，未发送的文字/图片/场景提示会带到目标会话再发。附件 id 属当前 owner 不属会话，对端一般能引用；要空输入请先清附件或点「新对话」。
 
 `useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」只 abort 已挂起的 controller；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
@@ -250,7 +260,7 @@ flowchart TB
 
 **`listRef` 契约**：滚动容器必须把 composable 返回的 `listRef` 绑到 DOM（`ref="listRef"` 且从 `useChatScroll()` 解构出同名变量）。**现状缺口**：`Chat.vue` 模板有 `ref="listRef"`，但 script 解构漏了 `listRef` → composable 内恒为 `null`，贴底 / 滚动监听静默失效。修滚动问题先查这处接线。
 
-历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入：**Enter 或 blur 提交** / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中**点选其它会话或点「新对话」都会 toast「请先停止当前生成」并拒绝；顶栏「历史」按钮亦 `:disabled="sending"`（路由 `id` 变化仍会 abort，见上）。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。
+历史抽屉交互（`useChatHistory`）：长按 **`LONG_PRESS_MS = 480`** 弹出菜单 → 置顶、重命名、删除；长按后约 350ms 内吞掉合成 click，避免误进会话。菜单 UI 是 `ChatContextMenu`：**`Teleport` 到 `body`**（非 scoped 样式），避免被抽屉 `overflow` 裁切；点遮罩关闭。重命名为行内输入：**Enter 或 blur 提交** / Esc 取消；删除当前会话会重置到空聊并清路由。流式 **`sending` 中**点选其它会话或点「新对话」都会 toast「请先停止当前生成」并拒绝；顶栏「历史」按钮亦 `:disabled="sending"`（路由 `id` 变化仍会 abort，见上）。`travel-last-conversation-id` 仅在绑定/清空时 **写入或删除**，进页**不会** `getItem` 自动恢复——恢复靠 `/chat?id=` 或历史抽屉点选。列表 `fetchConversations` **不**传 AbortSignal（与规划记录页离开即 abort 相反）；关抽屉或离开 Chat 后仍可能 toast「加载历史失败」，连点打开可能用旧响应盖新列表。
 
 ## 行程规划模块
 
@@ -351,7 +361,7 @@ Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块：
 
 **常见问题**（`CHAT_FAQS`）：四条文案芯片（北京景点 / 上海美食 / 成都三日游 / 旅行保险）；点击 `faqClick` → 直接当用户问题发送，**不**带 `sceneHint`。
 
-`useChatSend`：选快捷入口 → 设 `sceneHint` + 预填草稿，并 toast「请添加图片后发送」；发消息前可压缩上传图片；`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
+`useChatSend`：选快捷入口 → 设 `sceneHint`；**仅当草稿为空**才预填文案，并 toast「请添加图片后发送」。已有输入时 **只改 `sceneHint`**——发出去的是原草稿 + 新场景加权（与 FAQ 芯片「立刻当问题发送、不带 sceneHint」不同）。`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
 
 **待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer 禁用发送（toast「图片上传中，请稍候」）；存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
 
@@ -459,9 +469,16 @@ docker run --rm -p 8080:80 travel-h5
 | 芯片还显示城市，请求却无 location | 预期：芯片粘滞；body 只在 `needsUserLocation` / 有附件+场景入口时带上 |
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
+| 首轮停止后再发变成两条历史 | 预期：`done` 前未 `bindConversationId`；下一轮省略 id，后端再建会话 |
+| 刚生成完规划一刷新又开始跑 | 预期：地址栏仍是 `city/budget/days`，不会改成 `/detail?id=`；落库结果从规划记录进 |
+| 快切会话后刚发的消息消失 | 预期：旧 `loadConversation` 的 `finally` 提前放开输入；新详情整表盖 `messages` |
+| 选图立刻发送却没带图 | 预期：压缩入列前无 pending，发送闸不拦；等缩略图 uploading/ready 再发 |
+| 点历史会话后草稿/图还在 | 预期：仅「新对话」清草稿；点选不清输入/附件/`sceneHint` |
+| 关历史抽屉仍 toast 加载失败 | 预期：`fetchConversations` 不 abort；与规划记录页不同 |
 | 生成结束却出现「暂时没有生成内容」 | 预期：无助手 chunk 且非 abort 时 `finally` 补占位气泡 |
 | 生成中点历史会话 / 「新对话」无反应 | 预期：须先点「停止」；否则 toast「请先停止当前生成」 |
 | 生成中浏览器后退切到别的 `/chat?id=` 流断了 | 预期：路由 `id` 变化走 `loadConversation`→`abortSending`，抽屉闸拦不住 |
+| 点了场景入口文案没变 | 预期：草稿非空时只改 `sceneHint`，不覆盖输入 |
 | 重命名点别处就提交了 | 预期：行内输入 **blur** 与 Enter 一样 `commitInlineRename`；Esc 才取消 |
 | 点了场景入口却发不出去 | 入口只预填文案；须再加图（或改文案后纯文本发）；上传中/失败图会拦发送 |
 | 登出后 clientId 变了 | 预期：登出保留 `travel-client-id`；只有清站点数据才会换匿名身份 |
