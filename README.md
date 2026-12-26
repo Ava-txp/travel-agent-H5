@@ -248,9 +248,9 @@ flowchart TB
 
 **点选历史不清草稿**：「新对话」会 `clearSendDraft`（输入、附件、`sceneHint`）。从抽屉点选另一会话 **不会** 清草稿，未发送的文字/图片/场景提示会带到目标会话再发。附件 id 属当前 owner 不属会话，对端一般能引用；要空输入请先清附件或点「新对话」。
 
-`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」只 abort 已挂起的 controller；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。
+`useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」（`stopGeneration`）只 `abortStream()`，**不** bump `sendSeq`、**不** `clearSendState`；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。在定位 Promise 结束前 `sending` 仍为 true（`finally` 才清），输入禁用、无法再发——与路由 `abortSending`（立刻 `abortPendingRequest` + `clearSendState`）不对称。
 
-**定位完成后才看 abort**：写 `userLocation` / 失败 toast「未能获取位置…」发生在 `sendSeq` / `controller.signal.aborted` 判断**之前**。定位阶段点「停止」、或路由 `/chat?id=` 变化触发 `abortSending`，仍可能随后出现定位芯片或失败 toast。路由 abort 走 `clearSendState`，只清 `sending`/`thinking`，**不清 `locating`**——切到目标会话后，旧定位结束前仍可能显示「正在获取位置…」。
+**定位完成后才看 abort**：写 `userLocation` / 失败 toast「未能获取位置…」发生在 `sendSeq` / `controller.signal.aborted` 判断**之前**。失败 toast 另有门闩：仅 `location === null` **且** `attachments.length === 0` 才弹出；本轮有附件时定位失败静默。定位阶段点「停止」、或路由 `/chat?id=` 变化触发 `abortSending`，仍可能随后出现定位芯片或失败 toast。路由 abort 走 `clearSendState`，只清 `sending`/`thinking`，**不清 `locating`**——切到目标会话后，旧定位结束前仍可能显示「正在获取位置…」。
 
 对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
@@ -402,7 +402,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 **定位预算拆分**：浏览器 GPS `timeout` / `GEO_TIMEOUT_MS` 为 **8s**；`maximumAge` 与内存缓存 TTL 均为 10min；并发合并为单次 inflight。成功拿到坐标后 `enrichWithCity` → `reverseGeocodeLocation`（Axios，**默认 120s**，无更短超时），故「正在获取位置…」可能远超 8s。GPS 抛错时 `getUserLocation` 仍可能 `return cached`——**即使缓存已过 TTL**——表现成短暂「错城市」；完全无缓存则返回 `null`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
 
-**反查失败仍写缓存**：`enrichWithCity` catch 后返回无 `city` 的坐标对象，`getUserLocation` 仍把它写入 10min 内存 `cached`。缓存命中条件在 `withCity` 时还要求 `cached.city`——Chat 始终 `getUserLocation({ withCity: true })`，因此反查失败后**每次**需要定位的发送都会重新跑 GPS（8s）+ 反查（Axios 120s），「正在获取位置…」可能反复拉满；芯片也不出现（无 `city`）。刷新 / 重开页可清内存缓存。
+**反查失败仍写缓存**：`enrichWithCity` catch 后返回无 `city` 的坐标对象，`getUserLocation` 仍把它写入 10min 内存 `cached`。成功路径的缓存命中在 `withCity` 时还要求 `cached.city`——Chat 始终 `getUserLocation({ withCity: true })`，因此 TTL 内有 coords-only 缓存时仍会重新跑 GPS + 反查，「正在获取位置…」可能反复拉满；芯片也不出现（无 `city`）。例外：GPS `catch` 是**无条件** `return cached`（不看 `withCity` / `city` / TTL）——若后续 GPS 再失败，会直接回退这份 coords-only 缓存并**跳过反查**。刷新 / 重开页可清内存缓存。
 
 **Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。
 
@@ -459,9 +459,9 @@ docker run --rm -p 8080:80 travel-h5
 | 流式时滚不到底 / 乱跳 | 先查 `Chat.vue` 是否从 `useChatScroll` 解构并绑定了 `listRef`（现状漏绑则静默失效）；上滑后 `stickToBottom=false` 是预期；贴底阈值 80px；勿改成 `scrollIntoView({behavior:'smooth'})` |
 | 助手气泡挤成一行 | `renderMarkdown` 会把字面 `\\n` 转成真换行；若仍挤一行查上游是否未转义或 DOMPurify 失败走了纯文本 |
 | 有定位无城市名 | 反查 502/超时；消息仍可发送，仅缺 `city`/`displayName`；查后端出站与 Nominatim UA |
-| 反查失败后每次发送都重新转圈很久 | 预期：无 `city` 的坐标仍写入缓存，但 `withCity` 命中要 `cached.city`；Chat 每轮重跑 GPS+反查，芯片也不显示 |
-| 「正在获取位置」远超 8s / 点停止仍转圈 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation`；定位阶段停止后本轮不 POST，会留下无回复用户气泡 |
-| 停止/切会话后仍出定位芯片或「未能获取位置」toast | 预期：写 `userLocation`/toast 在 abort 判断之前；路由 `abortSending` 不清 `locating` |
+| 反查失败后每次发送都重新转圈很久 | 预期：无 `city` 的坐标仍写入缓存，但成功路径 `withCity` 命中要 `cached.city`；Chat 每轮重跑 GPS+反查，芯片也不显示。若 GPS 再失败则无条件回退该缓存并跳过反查 |
+| 「正在获取位置」远超 8s / 点停止仍转圈 / 发不出下一条 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation`、不立刻清 `sending`；定位结束前输入仍锁，本轮不 POST，会留下无回复用户气泡。路由 abort 才会立刻 `clearSendState` |
+| 停止/切会话后仍出定位芯片或「未能获取位置」toast | 预期：写 `userLocation`/toast 在 abort 判断之前；失败 toast 仅无附件时；路由 `abortSending` 不清 `locating` |
 | 对话一直「思考中」、规划超时逻辑对不上 | 预期：chat SSE **无**客户端连接/总时长超时；首包前后端可能摘要；只能「停止」或离开页面 |
 | Docker 上传 1–5MB 图 413、本地却成功 | 预期：H5 Nginx 默认 body 1MB；需提高 `client_max_body_size` |
 | 登录态下会话/规划突然变空 | Token 过期后旅行域不 401；先开「我的」触发 `fetchMe` 清会话，或核 `/api/auth/me` |
