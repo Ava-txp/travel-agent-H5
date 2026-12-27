@@ -166,6 +166,8 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 - `streamTravelChat` → `POST /api/travel/chat`，**自建 ReadableStream 解析**（**不**走 `api/sse.ts`）  
   按 SSE 回调 `chunk`；可传 `conversationId` 续聊，省略则后端新建并在 `done` 中回传 id。`done.content` 兼容对象 `{ conversationId, content, usage? }` 或纯字符串；仅当尚无 chunk 文本时才用 `content` 回填。
 
+**Chat 流结束但没有 `done`**：`streamTravelChat` 在 reader 结束后仍 `return { content, conversationId }`，**不抛错**。已有 chunk 则保留助手气泡、不 toast；首轮 `conversationId` 仍空，地址栏不写 `?id=`，下一轮会再建会话。规划 `streamTravelRecommend` 相反：无 `done` 当失败（「生成旅游规划失败」）。排障「对话看起来说完了但历史里像新开一条」先看 Network 里 SSE 是否缺 `done`。
+
 **聊天请求可选字段**（`streamTravelChat` / `ChatLocationPayload`）：
 
 | 字段 | 说明 |
@@ -203,7 +205,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 - Axios 响应拦截器在 HTTP `401` 时额外调用 `clearAuthSession`；SSE 的 `fetch` 路径（chat / recommend）即使拿到 `401`/`auth` 也**不会**清 Token
 - 成功分支现有调试残留：`console.log("response", response)`（`axiosRequest.ts`）；联调噪音来源，上线前可删，不影响错误映射
 
-开发代理（`vite.config.ts`）：`/api` → `http://localhost:5000`，`timeout` / `proxyTimeout` 为 `0`，避免长 SSE 被 Vite 掐断。Chat SSE 错误多为原始 `Error`（无 `ApiError.kind`）；规划 SSE 才映射 `RATE_LIMITED` / `PARSE_FAILED`。
+开发代理（`vite.config.ts`）：`/api` → `http://localhost:5000`，`timeout` / `proxyTimeout` 为 `0`，避免长 SSE 被 Vite 掐断。Chat SSE 错误多为原始 `Error`（无 `ApiError.kind`）；规划 SSE 才映射 `RATE_LIMITED` / `PARSE_FAILED`。断网时对话 toast 往往是浏览器原文 `Failed to fetch`，不会改写成规划页的「网络异常…」；`finally` 里助手占位也会变成「抱歉，Failed to fetch」。
 
 ## Chat 模块数据流
 
@@ -284,8 +286,8 @@ flowchart LR
 
 | 点 | 行为 |
 |----|------|
-| 目的地 | 只读字段 → `van-area`（`columns-num=2`，取最后一级市名）；数据来自 `@vant/area-data` 的 `areaList`（升级城市包需升该依赖） |
-| 热门城市 | 写死 8 城：北京/上海/广州/深圳/成都/杭州/西安/重庆；点选填入 `destination` |
+| 目的地 | 只读字段 → `van-area`（`columns-num=2`，取最后一级）。`@vant/area-data@2.1.0` 市级名带「市」（`北京市`/`广州市`）；港澳为 `香港岛`/`澳门半岛`，**不是**热门芯片的 `北京`/`香港`。该字符串原样进入 `/detail?city=` 与 recommend SSE（升级城市包需升该依赖） |
+| 热门城市 | 写死 8 城短名：北京/上海/广州/深圳/成都/杭州/西安/重庆；点选填入 `destination`。与地区选择器字符串不一致属预期 |
 | 跳转防抖 | `debounceLeading(..., 1500)`：首次立即 `router.push`，1.5s 内重复点击忽略 |
 | 校验 | 目的地非空；预算数字且 ≥ 100；天数 1–30（与后端一致） |
 
@@ -363,9 +365,9 @@ Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块：
 | `ticket_itinerary` | 门票/行程 | 帮我识别这张票/行程单的关键信息 |
 | `food_menu` | 美食/价目 | 按这份菜单帮我推荐，兼顾预算 |
 
-**常见问题**（`CHAT_FAQS`）：四条文案芯片（北京景点 / 上海美食 / 成都三日游 / 旅行保险）；点击 `faqClick` → 直接当用户问题发送，**不**带 `sceneHint`。
+**常见问题**（`CHAT_FAQS`）：四条文案芯片（北京景点 / 上海美食 / 成都三日游 / 旅行保险）；点击 `faqClick` → `sendMessage(问题文案)`，**不是**独立发送通道。会带上当前 ready 附件和已选 `sceneHint`（若刚点过「拍照问问」）；`spot_sign` / `food_menu` 且已有附件时仍可能走场景定位。发出后清空输入、附件、`sceneHint`。FAQ 文案本身通常不命中 `needsUserLocation`。
 
-`useChatSend`：选快捷入口 → 设 `sceneHint`；**仅当草稿为空**才预填文案，并 toast「请添加图片后发送」。已有输入时 **只改 `sceneHint`**——发出去的是原草稿 + 新场景加权（与 FAQ 芯片「立刻当问题发送、不带 sceneHint」不同）。`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
+`useChatSend`：选快捷入口 → 设 `sceneHint`；**仅当草稿为空**才预填文案，并 toast「请添加图片后发送」。已有输入时 **只改 `sceneHint`**——发出去的是原草稿 + 新场景加权（与 FAQ 不同：FAQ 立刻发送，但仍会带走当前附件/`sceneHint`）。`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
 
 **待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer 禁用发送（toast「图片上传中，请稍候」）；存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
 
@@ -478,6 +480,10 @@ docker run --rm -p 8080:80 travel-h5
 | 点「新对话」却调了 createConversation | UI 不会调；首轮 SSE 省略 id 即可 |
 | 停止生成后气泡半截 | 预期：abort 保留 partial，与后端可能落库部分助手消息一致 |
 | 首轮停止后再发变成两条历史 | 预期：`done` 前未 `bindConversationId`；下一轮省略 id，后端再建会话 |
+| 对话看起来说完了但下一句又新开会话 | 预期：流正常结束但缺 `done` 时 Chat **不抛错**、也不绑 id；规划缺 `done` 才会失败 |
+| 点了常见问题却带了图 / 场景提示 | 预期：FAQ 复用 `sendMessage`，发出前会带上 pending 附件与 `sceneHint` |
+| 热门城市和地区选择器生成的 city 不一样 | 预期：芯片是短名（`北京`），选择器是 area-data 原文（`北京市`/`香港岛`）；对一下地址栏 `city=` |
+| 对话断网 toast 是英文 Failed to fetch | 预期：Chat 用原始 `Error.message`；规划页才映射「网络异常…」 |
 | 刚生成完规划一刷新又开始跑 | 预期：地址栏仍是 `city/budget/days`，不会改成 `/detail?id=`；落库结果从规划记录进 |
 | 快切会话后刚发的消息消失 | 预期：旧 `loadConversation` 的 `finally` 提前放开输入；新详情整表盖 `messages` |
 | 选图立刻发送却没带图 | 预期：压缩入列前无 pending，发送闸不拦；等缩略图 uploading/ready 再发 |
