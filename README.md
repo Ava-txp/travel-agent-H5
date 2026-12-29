@@ -309,6 +309,8 @@ flowchart LR
 | `SLOW_TTFT_MS`（8s）→ `slow_ttft` | **只改 hint**，不掐流；仅停留在 `waiting_ttft`/`slow_ttft` 时有意义 |
 | `CHUNK_IDLE_MS`（15s）→ `idle_gap` | **只改 hint**，不掐流 |
 
+**`idle_gap` 与后端心跳**：`onEvent` 对**每条** SSE 事件（含 `stage`）都会 `lastEventAt = Date.now()`。后端 `/recommend` 约每 **3s** 发 `stage:generating`（`HEARTBEAT_MS`），短于前端 `CHUNK_IDLE_MS`（15s）。因此只要 HTTP 流还在、心跳还在，LLM 长时间不出 `meta`/`day`/`chunk` 时，`idle_gap` /「连接较慢，仍在生成…」**几乎不会出现**——计时器被心跳不断重置。该 hint 主要覆盖「流断心跳」类空档，不要用它判断模型是否在吐字。
+
 因此卡在 `waiting_ttft` / `streaming` 时要等**总超时**才会失败，不是 15s 空闲就断。历史详情卡住则按 **12s** 连接超时失败。若首包直接是 `meta`/`day`，用户可能看不到「检索景点…」类 TTFT 文案，属预期。
 
 **重试清空 partial**：`Detail` / `PlanResult` / `PlanErrorState` 的 `@retry` 都调 `loadPlan`；入口处会把 `planData = null` 再重连 SSE/REST。流式已展示的行程会先消失，属预期。
@@ -396,9 +398,9 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 **何时附带定位**（`needsUserLocation`，避免进页弹权限）：
 
 - 文案匹配「附近 / 当前位置 / 当地 / 这附近」等显式意图；或
-- 问天气/出行类（天气、下雨、穿衣、适不适合出门等）且**未**命中内置城市名正则（含国内省会/热门城 + 东京/首尔/曼谷等常见出境城）
+- 问天气/出行类（天气、下雨、穿衣、适不适合出门等）且**未**命中 `NAMED_CITY_RE`（`utils/geolocation.ts` 内固定名单：国内省会/热门城 + 东京/首尔/曼谷等常见出境城）
 
-点名城市后问天气 → **不**弹定位（交给后端 `geocode_location` / 用户口述城市）。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
+**不是「任意点名城市」都跳过**：名单外的目的地（如大理、桂林、丽江、张家界）问天气/适不适合出门时，**仍会**弹定位。只有正则命中才交给后端 `geocode_location` / 用户口述城市。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
 
 **芯片 vs 请求体**：Composer 芯片要 `userLocation?.city` 才显示（`locating` 转圈除外）。有城市的定位成功后芯片会粘滞（不自动清）；但请求是否带 `location` 仍按上表每轮重算——普通闲聊即使芯片还在，body 也可能不含坐标。仅有坐标、无 `city` 时芯片不出现，消息仍可只带坐标发出。
 
@@ -441,6 +443,7 @@ docker run --rm -p 8080:80 travel-h5
 | `/detail?id=` 历史详情约 12s 失败 | 预期：历史 REST 成功前 `loadState` 一直是 `connecting`，先触发 12s 连接超时（不是文案里的 30s 总时长） |
 | 没看到「检索景点…」就直接出行程 | 预期：首个可合并事件若是 `meta`/`day`/`budget`，会跳过 `waiting_ttft` 直接 `streaming` |
 | 卡在 waiting_ttft / streaming 很久 | `slow_ttft` / `idle_gap` **不** abort；要等总超时（≈`30s+days×20s`） |
+| 模型很久不出字却看不到「连接较慢」 | 预期：后端每 3s `stage` 心跳也会刷新 `lastEventAt`，`idle_gap`（15s）几乎不会触发；只要流还在就等总超时 |
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
 | 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
@@ -448,6 +451,7 @@ docker run --rm -p 8080:80 travel-h5
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
 | 登录态丢失 | Axios HTTP `401` 会清 Token；**Profile `fetchMe` 任意失败**（网络/超时/5xx）也会 `clearAuthSession`；`logout()` finally 同样清。SSE `fetch` 401 **不会**清；核对后端 `JWT_SECRET` / 网络 |
+| 登录态聊天突然「Conversation not found」/ Invalid attachment | Token 已过期：SSE 仍带 Bearer，后端 `optionalAuth` 变匿名；登录态 `conversationId` / 附件不在匿名切片 → HTTP 404/400。**不清 Token**（与 Axios 401 不同）。先开「我的」触发 `fetchMe` 或重登 |
 | 登录后看不到匿名会话 / 规划 | 确认注册登录请求带了同一 `travel-client-id`；换浏览器或清 localStorage 会丢匿名侧数据 |
 | 登录 toast 只提会话、规划却已在 | 预期行为：UI 只读 `mergedConversations`；`mergedPlans` 仍由后端合并，打开规划记录页核对 |
 | 登录后跳错页 | 检查 `?redirect=`；缺省进 `/profile`；Profile 入口会带 `redirect=/profile` |
@@ -469,6 +473,7 @@ docker run --rm -p 8080:80 travel-h5
 | 登录态下会话/规划突然变空 | Token 过期后旅行域不 401；先开「我的」触发 `fetchMe` 清会话，或核 `/api/auth/me` |
 | 定位失败却带了旧城市 | 预期：GPS 失败可回退过期 `cached`；`getUserLocation({ force })` 存在但 UI 未暴露，只能刷新/重开页清内存缓存 |
 | 浏览器不弹定位 | 文案须命中 `needsUserLocation`，或场景入口 **且已有附件**；HTTPS / 本机权限需已允许 |
+| 点名了城市仍弹定位 | 预期：仅 `NAMED_CITY_RE` 固定名单跳过；大理/桂林/丽江等名单外城市问天气仍会定位 |
 | 场景入口纯文本不带定位 | 预期：`sceneNeedsLocation` 还要求 `attachments.length > 0` |
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
 | 点开记录无详情 | `fetchPlanDetail` 404：记录属其他 owner，或匿名/登录身份切换后 client 不一致 |
