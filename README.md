@@ -254,9 +254,11 @@ flowchart TB
 
 **定位完成后才看 abort**：写 `userLocation` / 失败 toast「未能获取位置…」发生在 `sendSeq` / `controller.signal.aborted` 判断**之前**。失败 toast 另有门闩：仅 `location === null` **且** `attachments.length === 0` 才弹出；本轮有附件时定位失败静默。定位阶段点「停止」、或路由 `/chat?id=` 变化触发 `abortSending`，仍可能随后出现定位芯片或失败 toast。路由 abort 走 `clearSendState`，只清 `sending`/`thinking`，**不清 `locating`**——切到目标会话后，旧定位结束前仍可能显示「正在获取位置…」。
 
-对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
+对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送——`ChatComposer` 用 `@keydown.enter.exact.prevent`，**未**判断 `event.isComposing`；中文 IME 确认候选词时可能误发送，或单独 Enter 被 `preventDefault` 吞掉（`canSend` 为 false 时仍 prevent、只是不 `emit('send')`）。Shift+Enter 仍可换行。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
 **空流 / 失败占位**：`finally` 里若本轮未产生助手气泡且非用户 abort，仍会 `upsertAssistant` 一条占位——有 `failMessage` 则「抱歉，{msg}」，否则「暂时没有生成内容，请稍后再试。」；abort 不弹 toast、不补这条占位。
+
+**流中途 `error` 且已有 chunk**：`chat.ts` 遇到 `type: "error"` 会 `throw`；`useChatSend` catch 后 toast 后端文案。若此前 `onChunk` 已 `upsertAssistant`（`assistantId !== null`），`finally` **不会**改写成「抱歉，…」，半截气泡保留。占位只发生在本轮还没有任何助手气泡时；勿把「说到一半失败留下半截」误判成用户 abort。
 
 **离开 Chat 页**：`Chat.vue` `onUnmounted` 会调用 `abortPendingRequest` + `abortLoadRequest`（并 `disposeScroll` / `disposeHistory`）。正在流式生成时直接返回/切路由 = 中止 SSE；已展示 partial 保留在内存里，但若未等 `done` 就卸载，是否与后端落库对齐取决于服务端 abort 语义（见后端 README）。
 
@@ -289,7 +291,7 @@ flowchart LR
 | 目的地 | 只读字段 → `van-area`（`columns-num=2`，取最后一级）。`@vant/area-data@2.1.0` 市级名带「市」（`北京市`/`广州市`）；港澳为 `香港岛`/`澳门半岛`，**不是**热门芯片的 `北京`/`香港`。该字符串原样进入 `/detail?city=` 与 recommend SSE（升级城市包需升该依赖） |
 | 热门城市 | 写死 8 城短名：北京/上海/广州/深圳/成都/杭州/西安/重庆；点选填入 `destination`。与地区选择器字符串不一致属预期 |
 | 跳转防抖 | `debounceLeading(..., 1500)`：首次立即 `router.push`，1.5s 内重复点击忽略 |
-| 校验 | 目的地非空；预算数字且 ≥ 100；天数 1–30（与后端一致） |
+| 校验 | 目的地非空；预算数字且 ≥ 100；天数 1–30（与后端一致）。**仅 Home 表单**做区间校验；Detail / `usePlanLoad` 只拦缺参（`invalid_params`），不复验预算/天数上下限 |
 
 | 模块 | 职责 |
 |------|------|
@@ -317,7 +319,7 @@ flowchart LR
 
 **Detail 展示优先级**（`Detail.vue`）：`isPending && !planData` → `PlanLoading`（仅生成态显示「取消生成」，`show-cancel="!isHistoryView"`）；一旦有 `planData`（含流式 partial）→ **`PlanResult`**（可带 `streaming` / `failed` 提示条），不再只显示 Loading；仅无数据且失败时才 `PlanErrorState`。`PlanResult` 在 `plan.tips` / `plan.warnings` 非空时分别渲染「实用提示」「注意事项」（通常随 `done` 完整出现）。
 
-**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。HTTP 非 2xx（含 `401`）经 `apiErrorFromResponse` → `ApiError.kind`（`401`→`auth`），**不**调用 `clearAuthSession`。缺 query 参数进 Detail → `invalid_params`（不可重试）。纯卸载（`onUnmounted`，如系统返回键未走 `goBack`）只把 `abortCause` 标为 `user` 并 abort（catch 直接 return），**不**写 `failed`/`canceled`；「取消生成」与 Detail `goBack()` 会先 `cancelLoad` → `errorKind = canceled`。
+**错误映射**（`recommendStream` → `ApiError`）：`RATE_LIMITED` → `rate_limited`（`retryAfter` 缺省 **12**）；`PARSE_FAILED` → `server`；其它 SSE `error` → `unknown`。HTTP 非 2xx（含 `401`）经 `apiErrorFromResponse` → `ApiError.kind`（`401`→`auth`），**不**调用 `clearAuthSession`。缺 query 参数进 Detail → `invalid_params`（不可重试）。**越界深链**（如 `budget=50` / `days=31`）：Home 拦得住，但直接打开 `/detail?city&budget&days` 时参数为 truthy 仍会进 SSE；后端先发 `stage` 再抛「预算需不少于 100 元」/「旅行天数需在 1–30 天之间」。该 SSE `error` 无 `RATE_LIMITED`/`PARSE_FAILED` → 前端 `unknown`，生成态标题走「规划引擎暂时不可用」，**丢掉**后端原文——排障核地址栏与 Network 里 SSE `error.message`。纯卸载（`onUnmounted`，如系统返回键未走 `goBack`）只把 `abortCause` 标为 `user` 并 abort（catch 直接 return），**不**写 `failed`/`canceled`；「取消生成」与 Detail `goBack()` 会先 `cancelLoad` → `errorKind = canceled`。
 
 **加载提示**（`buildHint`，随 `loadState` / `elapsedMs` 变化；实现：`composables/plan/hints.ts`）：
 
@@ -447,8 +449,11 @@ docker run --rm -p 8080:80 travel-h5
 | 点重试后已显示的行程没了 | 预期：`loadPlan` 先把 `planData` 置空再重连 |
 | `rate_limited` 倒计时 | 后端 SSE `error.code === RATE_LIMITED`；`retryAfter` 缺省 12s，倒计时内按钮禁用 |
 | 进 Detail 立刻「缺少必要参数」 | query 无 `id` 且缺 `city`/`budget`/`days`（`invalid_params`） |
+| Detail 显示「规划引擎暂时不可用」但 Network 是预算/天数文案 | 预期：Detail 不复验 Home 的 ≥100 / 1–30；越界深链先入 SSE，无码 `error` → `unknown`，hint 不用后端 `message` |
 | 离开 Detail 后算取消而非超时 | 预期：导航「返回」走 `goBack`→`cancelLoad`→`errorKind=canceled`；纯 `onUnmounted` abort 不落 `failed`/`canceled`（也不落 timeout） |
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
+| 中文输入法按 Enter 直接发出去 / 候选词确认异常 | 预期：Composer Enter 无 `isComposing` 判断且 `.prevent`；Shift+Enter 换行不受影响 |
+| 对话说到一半失败：toast 了但气泡半截 | 预期：已有 chunk 时保留 partial，不补「抱歉」占位；abort 才不 toast |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
 | 登录态丢失 | Axios HTTP `401` 会清 Token；**Profile `fetchMe` 任意失败**（网络/超时/5xx）也会 `clearAuthSession`；`logout()` finally 同样清。SSE `fetch` 401 **不会**清；核对后端 `JWT_SECRET` / 网络 |
 | 登录态聊天突然「Conversation not found」/ Invalid attachment | Token 已过期：SSE 仍带 Bearer，后端 `optionalAuth` 变匿名；登录态 `conversationId` / 附件不在匿名切片 → HTTP 404/400。**不清 Token**（与 Axios 401 不同）。先开「我的」触发 `fetchMe` 或重登 |
