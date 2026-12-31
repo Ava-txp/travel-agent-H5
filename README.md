@@ -351,15 +351,15 @@ flowchart LR
 
 登录 / 注册（`api/auth.ts`）会把当前 `clientId` 一并提交；后端合并匿名会话与规划后返回 token + `mergedConversations` / `mergedPlans`。Axios 拦截器始终带上 Bearer（若有）与 `X-Client-Id`；`401` 清本地会话。登出调 `/auth/logout` 后仍清本地（网络失败也清）。REST 错误经 `api/errors.ts` 归类为 `timeout` / `rate_limited` / `network` / `auth` / `server` / `unknown`（`ApiError.kind`）。
 
-**旅行域不会因坏 Token 清会话**：Chat / 规划 / 上传走后端 `optionalAuth`——过期或错误 Bearer **不 401**，同一 `X-Client-Id` 改查匿名切片（列表像被清空），本地仍显示已登录，Axios 也不会 `clearAuthSession`。规划页「登录已过期」文案因此很难出现。只有 `GET /auth/me`（Profile `fetchMe`）会 401 并清会话；排障先打开「我的」或核 `/api/auth/me`。
+**旅行域不会因坏 Token 清会话**：Chat / 规划 / 上传走后端 `optionalAuth`——过期或错误 Bearer **不 401**，同一 `X-Client-Id` 改查匿名切片（列表像被清空），本地仍显示已登录，Axios 也不会 `clearAuthSession`。规划页「登录已过期」文案因此很难出现。会触发 Axios `401`→`clearAuthSession` 的路径包括：`GET /auth/me`（Profile `fetchMe`）、以及 **`POST /auth/login` / `register` 失败**（账号或密码错误也是 401）。已登录用户打开 `/login` 输错密码会被清会话——不是只有「我的」会踢下线；排障先核 Network 里是哪条 401。
 
-约束与后端一致：账号为大陆手机号或邮箱；密码 ≥ 6；注册可选昵称（`Login.vue` 客户端先拦空账号与短密码；昵称输入框 `maxlength=20`）。`Login.vue` 仅根据 `mergedConversations` 提示同步会话——规划合并无单独 toast，可在「规划记录」页确认。`AuthResult` 类型也未声明 `mergedPlans`，即便响应带了该字段前端也会忽略。
+约束与后端一致：账号为大陆手机号或邮箱；密码 ≥ 6；注册可选昵称（`Login.vue` 客户端先拦空账号与短密码；昵称输入框 `maxlength=20`）。提交时 **账号 `trim`、密码不 trim**（与后端一致：首尾空格会留在密码里，长度按含空格计算）。`Login.vue` 仅根据 `mergedConversations` 提示同步会话——规划合并无单独 toast，可在「规划记录」页确认。`AuthResult` 类型也未声明 `mergedPlans`，即便响应带了该字段前端也会忽略。
 
 **登录回跳**：`/login?redirect=<path>`；成功后 `router.replace`，缺省 `/profile`。`Profile` 未登录时推送 `redirect=/profile`。`redirect` 须为字符串 query；当前不做 open-redirect 白名单（仅站内相对路径由调用方保证）。
 
 ## 多模态场景快捷入口
 
-Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块：
+Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块——**仅空会话渲染**；首轮发出后快捷入口与 FAQ 芯片消失，续聊无法再点选 `sceneHint`（除非历史点选后草稿里还留着未发的 hint）。
 
 **拍照问问**（`CHAT_SCENE_SHORTCUTS`）：
 
@@ -399,10 +399,10 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 **何时附带定位**（`needsUserLocation`，避免进页弹权限）：
 
-- 文案匹配「附近 / 当前位置 / 当地 / 这附近」等显式意图；或
+- 文案命中 `EXPLICIT_LOCATION_RE`（「附近 / 当前位置 / 当地 / 这附近 / **周边 / 周围 / 本地**」等）→ **立刻** `return true`，**不看** `NAMED_CITY_RE`。因此「上海本地美食」「北京周边」仍会弹 GPS；或
 - 问天气/出行类（天气、下雨、穿衣、适不适合出门等）且**未**命中 `NAMED_CITY_RE`（`utils/geolocation.ts` 内固定名单：国内省会/热门城 + 东京/首尔/曼谷等常见出境城）
 
-**不是「任意点名城市」都跳过**：名单外的目的地（如大理、桂林、丽江、张家界）问天气/适不适合出门时，**仍会**弹定位。只有正则命中才交给后端 `geocode_location` / 用户口述城市。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
+**不是「任意点名城市」都跳过**：名单外的目的地（如大理、桂林、丽江、张家界）问天气/适不适合出门时，**仍会**弹定位；显式位置词路径则连名单内城市也不跳过。只有天气分支才用名单短路。场景快捷入口 `spot_sign` / `food_menu` **仅在已有附件时**尝试定位（见上）。
 
 **芯片 vs 请求体**：Composer 芯片要 `userLocation?.city` 才显示（`locating` 转圈除外）。有城市的定位成功后芯片会粘滞（不自动清）；但请求是否带 `location` 仍按上表每轮重算——普通闲聊即使芯片还在，body 也可能不含坐标。仅有坐标、无 `city` 时芯片不出现，消息仍可只带坐标发出。
 
@@ -453,9 +453,13 @@ docker run --rm -p 8080:80 travel-h5
 | 离开 Detail 后算取消而非超时 | 预期：导航「返回」走 `goBack`→`cancelLoad`→`errorKind=canceled`；纯 `onUnmounted` abort 不落 `failed`/`canceled`（也不落 timeout） |
 | `PARSE_FAILED` 显示「规划引擎暂时不可用」 | 前端把该码映射为 `server` kind，走通用失败文案 |
 | 中文输入法按 Enter 直接发出去 / 候选词确认异常 | 预期：Composer Enter 无 `isComposing` 判断且 `.prevent`；Shift+Enter 换行不受影响 |
+| 行内重命名 IME 确认就提交了 | 预期：`onRenameKeydown` 的 Enter 同样无 `isComposing`；blur 也会 `commitInlineRename` |
 | 对话说到一半失败：toast 了但气泡半截 | 预期：已有 chunk 时保留 partial，不补「抱歉」占位；abort 才不 toast |
 | Docker 下 `/api` 502 | Compose 中后端服务名须为 `server`，与 `nginx.conf` 一致 |
-| 登录态丢失 | Axios HTTP `401` 会清 Token；**Profile `fetchMe` 任意失败**（网络/超时/5xx）也会 `clearAuthSession`；`logout()` finally 同样清。SSE `fetch` 401 **不会**清；核对后端 `JWT_SECRET` / 网络 |
+| 已登录去 `/login` 输错密码后会话丢了 | 预期：登录 401「账号或密码错误」经 Axios 拦截器 `clearAuthSession`；不是只有 `fetchMe` 会清 |
+| 登录态丢失 | Axios **任意** HTTP `401` 会清 Token（含登录/注册失败、`/me`）；**Profile `fetchMe` 任意失败**（网络/超时/5xx）也会 `clearAuthSession`；`logout()` finally 同样清。SSE `fetch` 401 **不会**清；核对后端 `JWT_SECRET` / 网络 |
+| 密码含首尾空格登录失败 | 预期：`Login.vue` 只 trim 账号，密码原样提交；与后端「密码不 trim」一致 |
+| 续聊看不到「拍照问问」/ FAQ | 预期：芯片只在 `messages.length === 0` 渲染；首轮后无法再点选 `sceneHint` |
 | 登录态聊天突然「Conversation not found」/ Invalid attachment | Token 已过期：SSE 仍带 Bearer，后端 `optionalAuth` 变匿名；登录态 `conversationId` / 附件不在匿名切片 → HTTP 404/400。**不清 Token**（与 Axios 401 不同）。先开「我的」触发 `fetchMe` 或重登 |
 | 登录后看不到匿名会话 / 规划 | 确认注册登录请求带了同一 `travel-client-id`；换浏览器或清 localStorage 会丢匿名侧数据 |
 | 登录 toast 只提会话、规划却已在 | 预期行为：UI 只读 `mergedConversations`；`mergedPlans` 仍由后端合并，打开规划记录页核对 |
@@ -478,7 +482,7 @@ docker run --rm -p 8080:80 travel-h5
 | 登录态下会话/规划突然变空 | Token 过期后旅行域不 401；先开「我的」触发 `fetchMe` 清会话，或核 `/api/auth/me` |
 | 定位失败却带了旧城市 | 预期：GPS 失败可回退过期 `cached`；`getUserLocation({ force })` 存在但 UI 未暴露，只能刷新/重开页清内存缓存 |
 | 浏览器不弹定位 | 文案须命中 `needsUserLocation`，或场景入口 **且已有附件**；HTTPS / 本机权限需已允许 |
-| 点名了城市仍弹定位 | 预期：仅 `NAMED_CITY_RE` 固定名单跳过；大理/桂林/丽江等名单外城市问天气仍会定位 |
+| 点名了城市仍弹定位 | 预期：`NAMED_CITY_RE` **只**短路天气/出行分支；文案含「本地/周边/周围」等显式词时名单内城市也会弹 GPS。大理/桂林等名单外城市问天气仍会定位 |
 | 场景入口纯文本不带定位 | 预期：`sceneNeedsLocation` 还要求 `attachments.length > 0` |
 | `/plans` 列表为空 | 生成时未带 `travel-client-id`，或 SSE `done` 无 `id`（落库失败）；与登录合并用同一 clientId |
 | 点开记录无详情 | `fetchPlanDetail` 404：记录属其他 owner，或匿名/登录身份切换后 client 不一致 |
