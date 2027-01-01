@@ -18,10 +18,10 @@ Vue 3 + Vite + Vant 移动端 H5，核心能力是**行程推荐**与**多模态
 npm install
 npm run dev      # 开发：默认代理 /api → http://localhost:5000
 npm run build    # 类型检查 + 生产构建
-npm run preview  # 预览构建产物
+npm run preview  # 预览构建产物（无 /api 代理）
 ```
 
-开发时需本地后端监听 `5000` 端口（见 `vite.config.ts` 中的 proxy）。
+开发时需本地后端监听 `5000` 端口（见 `vite.config.ts` 中的 `server.proxy`）。**`npm run preview` 只有静态预览，没有挂 `/api` 代理**——预览态请求会 404；联调请用 `npm run dev`，或 Docker/Nginx 反代。
 
 ## 分层架构
 
@@ -193,7 +193,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 **上传**：选图时即 `compressImageFile` + `uploadTravelImage`（`addImageFiles`，**不是**点发送才上传）。multipart field `file`（Axios 须去掉默认 `Content-Type`，让浏览器带 boundary）；成功返回 `{ id, url, mime, width?, height? }`。`url` 为后端相对路径 `/api/travel/uploads/files/<id>`，经 Vite/Nginx 同源反代可读；后端对该 GET **无鉴权**且 `Cache-Control` 约一年 immutable。随后 chat 只传 `{ id, type: "image" }`（最多 3）。常见失败文案来自后端：MIME 不符、>5MB、缺 `file`、附件非当前 owner。
 
-**压缩完成前无 pending 行**：「上传中禁用发送」此时不生效。选图后立刻点发送：有文案则本轮 **不带图** 发出去，缩略图随后才出现在输入区；无文案会 toast「请输入问题或添加图片」。`MAX_ATTACHMENTS_PER_SEND=3` 只按当前数组算余量，压缩尚未入列时连点选图可以超过 3 张，后端再拒。等缩略图进入 `uploading`/`ready` 再发。`uploadTravelImage` 虽支持 `signal`，`addImageFiles` **不传**；离开 Chat / 点掉缩略图都取消不了 in-flight 压缩上传。
+**压缩完成前无 pending 行**：「上传中禁用发送」此时不生效。选图后立刻点发送：有文案则本轮 **不带图** 发出去，缩略图随后才出现在输入区；无文案会 toast「请输入问题或添加图片」。`MAX_ATTACHMENTS_PER_SEND=3` 只按当前数组算余量，压缩尚未入列时连点选图可以超过 3 张，后端再拒。等缩略图进入 `uploading`/`ready` 再发。一次选多张会 **串行** `compressImageFile` + `uploadTravelImage`（`for...await`）；任一仍为 `uploading` 就禁用发送，总等待≈各张耗时之和。`uploadTravelImage` 虽支持 `signal`，`addImageFiles` **不传**；离开 Chat / 点掉缩略图都取消不了 in-flight 压缩上传。
 
 ### HTTP 客户端 `api/axiosRequest.ts`
 
@@ -240,7 +240,12 @@ flowchart TB
 
 **会话路由契约**：加载 / 续聊以 `/chat?id=` 为准（`router.replace` 同步）。「新对话」只做本地 `resetToEmptyChat`（清消息、清 query），**不**调 `createConversation`；首条消息省略 `conversationId`，后端创建后经 `done` → `bindConversationId` 写回路由。
 
-**首轮绑定只等 `done`**：`conversationId` 仅从 SSE `done` 取出后 `bindConversationId`。首条消息点「停止」或在 `done` 前离开页面：客户端 id 仍为 `null`，已展示气泡留在内存，但下一轮发送仍省略 id——后端会再建一个会话（服务端在开流前就可能已落库）。历史抽屉里会看到两条，当前页仍像同一聊。续同一条须等 `done` 写回 `?id=`，或从历史点开那条已落库会话。
+**首轮绑定只等 `done`**：`conversationId` 仅从 SSE `done` 取出后 `bindConversationId`。区分两种「中断」：
+
+- **页内停止**（`stopGeneration`）：组件仍挂载，已展示 partial / 用户气泡留在当前页；首轮 id 仍为 `null` 时下一轮发送仍省略 id——后端会再建一个会话（服务端在开流前就可能已落库）。历史抽屉里会看到两条，**当前页仍像同一聊**。
+- **离开页面卸载**：`App.vue` 无 `keep-alive`；`onUnmounted` 只 abort，组件状态随卸载销毁。再进无 `?id=` 的 `/chat` 是空会话；只有后端已落库且带 id 才能从历史拉回。勿把「气泡留在内存」套到卸载路径。
+
+续同一条须等 `done` 写回 `?id=`，或从历史点开那条已落库会话。
 
 **TabBar「对话」≠ 新会话**：底栏 `to="/chat"` 会清掉 query `id`，但 `useChatConversation` 对空 id **直接 return**——Chat 若仍挂载，内存里的 `conversationId` / 消息列表不变，后续发送仍续聊旧会话。真正清空：点「新对话」、刷新 `/chat`、或离开 Chat 再进（unmount 后 remount）。`travel-last-conversation-id` 仍只写不读。
 
@@ -252,7 +257,7 @@ flowchart TB
 
 `useChatSend`：发出后 `thinking=true` 直至首个 chunk；按钮切换为「停止」→ `AbortController.abort()`，**保留已展示 partial**，不弹错误 toast。发送顺序：先插入用户气泡并清空输入/附件 →（可选）`getUserLocation` → 再 `POST /chat`。注意：「停止」（`stopGeneration`）只 `abortStream()`，**不** bump `sendSeq`、**不** `clearSendState`；若仍在「正在获取位置…」，定位 Promise **不会**被取消，定位结束后发现已 abort 则 **本轮不发到后端**，列表会留下无回复的用户气泡（附件也已清空，需重输/重选）。在定位 Promise 结束前 `sending` 仍为 true（`finally` 才清），输入禁用、无法再发——与路由 `abortSending`（立刻 `abortPendingRequest` + `clearSendState`）不对称。
 
-**定位完成后才看 abort**：写 `userLocation` / 失败 toast「未能获取位置…」发生在 `sendSeq` / `controller.signal.aborted` 判断**之前**。失败 toast 另有门闩：仅 `location === null` **且** `attachments.length === 0` 才弹出；本轮有附件时定位失败静默。定位阶段点「停止」、或路由 `/chat?id=` 变化触发 `abortSending`，仍可能随后出现定位芯片或失败 toast。路由 abort 走 `clearSendState`，只清 `sending`/`thinking`，**不清 `locating`**——切到目标会话后，旧定位结束前仍可能显示「正在获取位置…」。
+**定位完成后才看 abort**：写 `userLocation` / 失败 toast「未能获取位置…」发生在 `sendSeq` / `controller.signal.aborted` 判断**之前**。失败 toast 另有门闩：仅 `location === null` **且** `attachments.length === 0` 才弹出；本轮有附件时定位失败静默。定位阶段点「停止」、或路由 `/chat?id=` 变化触发 `abortSending`，仍可能随后出现定位芯片或失败 toast。路由 abort 走 `clearSendState`，只清 `sending`/`thinking`，**不清 `locating`**——切到目标会话后，旧定位结束前仍可能显示「正在获取位置…」。**定位中离开 Chat** 同样不取消 `getUserLocation`；失败 toast 在 abort 判断前弹出，因此回到首页/「我的」后仍可能冒出「未能获取位置…」（成功路径主要暖内存 `cached`，对已卸载 UI 无芯片效果）。
 
 对话 SSE **没有**规划页那套 12s 连接 / 总时长超时——首包前后端还可能落库与 `prepareChatContext`（摘要），前端只显示「AI 正在思考中」；需要上限只能靠「停止」或离开页面 abort。无文案但有 ready 附件也可发；Composer **Enter**（非 Shift）触发发送——`ChatComposer` 用 `@keydown.enter.exact.prevent`，**未**判断 `event.isComposing`；中文 IME 确认候选词时可能误发送，或单独 Enter 被 `preventDefault` 吞掉（`canSend` 为 false 时仍 prevent、只是不 `emit('send')`）。Shift+Enter 仍可换行。助手 Markdown 更新另经 rAF 合并（与滚动 rAF 独立）。
 
@@ -260,7 +265,7 @@ flowchart TB
 
 **流中途 `error` 且已有 chunk**：`chat.ts` 遇到 `type: "error"` 会 `throw`；`useChatSend` catch 后 toast 后端文案。若此前 `onChunk` 已 `upsertAssistant`（`assistantId !== null`），`finally` **不会**改写成「抱歉，…」，半截气泡保留。占位只发生在本轮还没有任何助手气泡时；勿把「说到一半失败留下半截」误判成用户 abort。
 
-**离开 Chat 页**：`Chat.vue` `onUnmounted` 会调用 `abortPendingRequest` + `abortLoadRequest`（并 `disposeScroll` / `disposeHistory`）。正在流式生成时直接返回/切路由 = 中止 SSE；已展示 partial 保留在内存里，但若未等 `done` 就卸载，是否与后端落库对齐取决于服务端 abort 语义（见后端 README）。
+**离开 Chat 页**：`Chat.vue` `onUnmounted` 会调用 `abortPendingRequest` + `abortLoadRequest`（并 `disposeScroll` / `disposeHistory`）。正在流式生成时直接返回/切路由 = 中止 SSE。组件无 `keep-alive`，卸载后 UI 状态清空——再进无 id 的 `/chat` 看不到刚才的 partial；是否与后端落库对齐取决于服务端 abort 语义（见后端 README）。页内「停止」才会把 partial 留在当前页。
 
 无效 `/chat?id=`（详情 404/失败）：toast 后 `resetToEmptyChat`（清消息与路由 id）。
 
@@ -477,6 +482,10 @@ docker run --rm -p 8080:80 travel-h5
 | 反查失败后每次发送都重新转圈很久 | 预期：无 `city` 的坐标仍写入缓存，但成功路径 `withCity` 命中要 `cached.city`；Chat 每轮重跑 GPS+反查，芯片也不显示。若 GPS 再失败则无条件回退该缓存并跳过反查 |
 | 「正在获取位置」远超 8s / 点停止仍转圈 / 发不出下一条 | 预期：8s 只约束 GPS；反查走 Axios 120s；「停止」不取消 `getUserLocation`、不立刻清 `sending`；定位结束前输入仍锁，本轮不 POST，会留下无回复用户气泡。路由 abort 才会立刻 `clearSendState` |
 | 停止/切会话后仍出定位芯片或「未能获取位置」toast | 预期：写 `userLocation`/toast 在 abort 判断之前；失败 toast 仅无附件时；路由 `abortSending` 不清 `locating` |
+| 离开 Chat 后在首页/我的仍 toast「未能获取位置」 | 预期：定位 Promise 不随卸载取消；失败 toast 在 abort 判断前；成功只暖缓存 |
+| `npm run preview` 下 `/api` 全 404 | 预期：proxy 只挂在 `vite` `server`；预览无代理，联调用 `dev` 或 Docker |
+| 一次选多张图上传很久才可发 | 预期：串行压缩+上传；任一 `uploading` 即禁用发送 |
+| 首轮未 `done` 就离开再进，气泡没了 | 预期：无 keep-alive，卸载清空 UI；页内停止才会保留气泡；续聊靠历史 id |
 | 对话一直「思考中」、规划超时逻辑对不上 | 预期：chat SSE **无**客户端连接/总时长超时；首包前后端可能摘要；只能「停止」或离开页面 |
 | Docker 上传 1–5MB 图 413、本地却成功 | 预期：H5 Nginx 默认 body 1MB；需提高 `client_max_body_size` |
 | 登录态下会话/规划突然变空 | Token 过期后旅行域不 401；先开「我的」触发 `fetchMe` 清会话，或核 `/api/auth/me` |
