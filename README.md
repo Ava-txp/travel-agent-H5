@@ -21,7 +21,7 @@ npm run build    # 类型检查 + 生产构建
 npm run preview  # 预览构建产物（无 /api 代理）
 ```
 
-开发时需本地后端监听 `5000` 端口（见 `vite.config.ts` 中的 `server.proxy`）。**`npm run preview` 只有静态预览，没有挂 `/api` 代理**——预览态请求会 404；联调请用 `npm run dev`，或 Docker/Nginx 反代。
+开发时需本地后端监听 `5000` 端口（见 `vite.config.ts` 中的 `server.proxy`）。**`npm run preview` 只有静态预览，没有挂 `/api` 代理**——预览态请求会 404；联调请用 `npm run dev`，或 Docker/Nginx 反代。`vite.config.ts` **未设** `server.host`（默认只绑 `localhost`）——同网手机打不开本机 dev；真机联调需 `vite --host` / 配 `server.host`，且非 localhost 的 HTTP 下 Geolocation 常被浏览器拦截。
 
 ## 分层架构
 
@@ -148,7 +148,7 @@ Dockerfile / nginx.conf     # 静态资源 + /api SSE 反代
 
 **生成成功不写 `?id=`**：与 Chat 首轮 `done` → `bindConversationId` 写回 `/chat?id=` 不对称——规划页地址栏仍是 `/detail?city&budget&days`。刷新当前页会按参数**再跑一轮 SSE**，不是读已落库记录。已保存的规划只在「规划记录」里点开 `/detail?id=`。`Detail` 只在 `onMounted` 调 `loadPlan`，同一组件实例上改 query 也不会重载。
 
-**规划记录页**（`PlanRecords.vue`）：进页 `fetchPlans`；离开 `onUnmounted` 会 abort 列表请求（避免卸载后 toast）。删除走 `showConfirmDialog` → `deletePlan` → 本地 filter；返回优先 `history.back()`，无历史则 `/`。
+**规划记录页**（`PlanRecords.vue`）：进页 `fetchPlans`；离开 `onUnmounted` 会 abort 列表请求（避免卸载后 toast）。删除走 `showConfirmDialog` → `deletePlan` → 本地 filter；返回优先 `history.back()`，无历史则 `/`。列表时间列渲染 **`createdAt`**（`YYYY-MM-DD HH:mm`），不是 `updatedAt`；后端列表排序却是 `updated_at DESC`——今日新建时两戳相同看不出差别，若日后有更新路径，展示时间与排序可能分叉。
 
 **会话 PATCH**（`updateConversation` → `PATCH /travel/conversations/:id`）：
 
@@ -293,7 +293,7 @@ flowchart LR
 
 | 点 | 行为 |
 |----|------|
-| 目的地 | 只读字段 → `van-area`（`columns-num=2`，取最后一级）。`@vant/area-data@2.1.0` 市级名带「市」（`北京市`/`广州市`）；港澳为 `香港岛`/`澳门半岛`，**不是**热门芯片的 `北京`/`香港`。该字符串原样进入 `/detail?city=` 与 recommend SSE（升级城市包需升该依赖） |
+| 目的地 | `placeholder` 写「请选择或输入城市」，但字段 **`readonly`**——只能点开 `van-area`（`columns-num=2`，取最后一级），**不能键入**名单外城市（如大理）。`@vant/area-data@2.1.0` 市级名带「市」（`北京市`/`广州市`）；港澳为 `香港岛`/`澳门半岛`，**不是**热门芯片的 `北京`/`香港`。该字符串原样进入 `/detail?city=` 与 recommend SSE（升级城市包需升该依赖） |
 | 热门城市 | 写死 8 城短名：北京/上海/广州/深圳/成都/杭州/西安/重庆；点选填入 `destination`。与地区选择器字符串不一致属预期 |
 | 跳转防抖 | `debounceLeading(..., 1500)`：首次立即 `router.push`，1.5s 内重复点击忽略 |
 | 校验 | 目的地非空；预算数字且 ≥ 100；天数 1–30（与后端一致）。**仅 Home 表单**做区间校验；Detail / `usePlanLoad` 只拦缺参（`invalid_params`），不复验预算/天数上下限 |
@@ -378,7 +378,9 @@ Chat 空态（`ChatMessageList`，`messages.length === 0`）分两块——**仅
 
 `useChatSend`：选快捷入口 → 设 `sceneHint`；**仅当草稿为空**才预填文案，并 toast「请添加图片后发送」。已有输入时 **只改 `sceneHint`**——发出去的是原草稿 + 新场景加权（与 FAQ 不同：FAQ 立刻发送，但仍会带走当前附件/`sceneHint`）。`spot_sign` / `food_menu` **仅当本轮已有附件**时才经 `sceneNeedsLocation` 尝试定位（纯文本 + `sceneHint`、无附件则不 geo，除非文案命中 `needsUserLocation`）。结构化抽取在服务端（需 `ENABLE_SCENE_PIPELINE=1`）。
 
-**待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer 禁用发送（toast「图片上传中，请稍候」）；存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
+**待发附件**（`PendingAttachment`）：`uploading` → `ready` / `error`。任一附件仍在 `uploading` 时 Composer **只禁用发送**（`canSend`；toast「图片上传中，请稍候」）——输入框与选图按钮的 `disabled` 仅看 `sending \|\| loadingHistory`，**上传中仍可改文案、再点选图**；`addImageFiles` 同样不因 `uploading` 早退，可再开一轮串行压缩/上传。存在 `error` 项须先移除再发（toast「请移除上传失败的图片后再发送」）。仅 `ready` 且带 `uploaded` 的 id 会进请求体。
+
+**气泡时间只有时刻**：`formatTime` 输出 `HH:MM`（跨日同刻无法区分）；历史回放与新发消息共用。
 
 H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFromText` / `SCENE_ANSWER_OUTLINE`。**当前无其它模块 import**——实装在服务端；前端改展示/脱敏前勿当死代码删掉契约。
 
@@ -390,7 +392,7 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 | 客户端标识 | `utils/clientId` → 请求头 `X-Client-Id`                  |
 | 多模态     | `imageCompress` → `uploadTravelImage` → `sceneHint` 加权 |
 | 内容渲染   | `marked`（GFM + `breaks`）+ `DOMPurify` → `renderMarkdown`；渲染前先把 `\r\n` 与字面 `\\n` 规范成真换行；消毒不可用时 **fail-closed** 转义为纯文本+`<br>` |
-| 定位       | `utils/geolocation`：按需 `getUserLocation`；GPS 超时 8s；反查走 Axios（默认 120s）；缓存 10min；GPS 失败可回退过期缓存 |
+| 定位       | `utils/geolocation`：按需 `getUserLocation`；`enableHighAccuracy: false`（偏 Wi-Fi/蜂窝粗定位）；GPS 超时 8s；反查走 Axios（默认 120s）；缓存 10min；GPS 失败可回退过期缓存 |
 
 **图片压缩**（`utils/imageCompress.ts`，发送前强制走）：
 
@@ -411,11 +413,11 @@ H5 `composables/chat/scenes.ts`：类型对齐 + `maskOrderNo` / `parseBudgetFro
 
 **芯片 vs 请求体**：Composer 芯片要 `userLocation?.city` 才显示（`locating` 转圈除外）。有城市的定位成功后芯片会粘滞（不自动清）；但请求是否带 `location` 仍按上表每轮重算——普通闲聊即使芯片还在，body 也可能不含坐标。仅有坐标、无 `city` 时芯片不出现，消息仍可只带坐标发出。
 
-**定位预算拆分**：浏览器 GPS `timeout` / `GEO_TIMEOUT_MS` 为 **8s**；`maximumAge` 与内存缓存 TTL 均为 10min；并发合并为单次 inflight。成功拿到坐标后 `enrichWithCity` → `reverseGeocodeLocation`（Axios，**默认 120s**，无更短超时），故「正在获取位置…」可能远超 8s。GPS 抛错时 `getUserLocation` 仍可能 `return cached`——**即使缓存已过 TTL**——表现成短暂「错城市」；完全无缓存则返回 `null`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
+**定位预算拆分**：浏览器 GPS `timeout` / `GEO_TIMEOUT_MS` 为 **8s**；`enableHighAccuracy: false`（不求高精度 GPS）；`maximumAge` 与内存缓存 TTL 均为 10min；并发合并为单次 inflight。成功拿到坐标后 `enrichWithCity` → `reverseGeocodeLocation`（Axios，**默认 120s**，无更短超时），故「正在获取位置…」可能远超 8s。粗定位成功时「附近」问答可能偏到相邻街区，属预期。GPS 抛错时 `getUserLocation` 仍可能 `return cached`——**即使缓存已过 TTL**——表现成短暂「错城市」；完全无缓存则返回 `null`。失败只打 warn，chat 仍可只带坐标或完全不带 `location`。
 
 **反查失败仍写缓存**：`enrichWithCity` catch 后返回无 `city` 的坐标对象，`getUserLocation` 仍把它写入 10min 内存 `cached`。成功路径的缓存命中在 `withCity` 时还要求 `cached.city`——Chat 始终 `getUserLocation({ withCity: true })`，因此 TTL 内有 coords-only 缓存时仍会重新跑 GPS + 反查，「正在获取位置…」可能反复拉满；芯片也不出现（无 `city`）。例外：GPS `catch` 是**无条件** `return cached`（不看 `withCity` / `city` / TTL）——若后续 GPS 再失败，会直接回退这份 coords-only 缓存并**跳过反查**。刷新 / 重开页可清内存缓存。
 
-**Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。
+**Profile 菜单**：进页调 `fetchMe` 刷新缓存用户；失败清本地会话。已通路由——「规划记录」→ `/plans`，「历史对话」→ `/chat`（进空聊页，**不**自动打开历史抽屉）。「我的收藏 / 设置 / 关于我们」仍 toast「功能开发中」。顶栏返回是裸 `router.back()`——**没有** Chat / Login / Detail / PlanRecords 那套 `history.length > 1` 再回退首页的兜底；直链打开 `/profile` 再点返回可能离开 SPA。
 
 ## Docker
 
@@ -484,6 +486,13 @@ docker run --rm -p 8080:80 travel-h5
 | 停止/切会话后仍出定位芯片或「未能获取位置」toast | 预期：写 `userLocation`/toast 在 abort 判断之前；失败 toast 仅无附件时；路由 `abortSending` 不清 `locating` |
 | 离开 Chat 后在首页/我的仍 toast「未能获取位置」 | 预期：定位 Promise 不随卸载取消；失败 toast 在 abort 判断前；成功只暖缓存 |
 | `npm run preview` 下 `/api` 全 404 | 预期：proxy 只挂在 `vite` `server`；预览无代理，联调用 `dev` 或 Docker |
+| 手机打不开本机 `npm run dev` | 预期：未设 `server.host`，默认只绑 localhost；需 `--host`，并注意非 localhost HTTP 下定位权限 |
+| Home 提示「可输入」却敲不出字 | 预期：placeholder 文案 vs `readonly`；只能地区选择器 / 热门芯片 |
+| 上传中仍能改字 / 再选图 | 预期：`uploading` 只禁用发送；输入与选图不锁，可叠加新一轮上传 |
+| 聊天气泡时间像「只有几点」 | 预期：`formatTime` 仅 `HH:MM`，无日期 |
+| 「附近」定位偏到隔壁街区 | 预期：`enableHighAccuracy: false` 粗定位 |
+| `/plans` 时间与排序对不上 | 预期：列表展示 `createdAt`，后端按 `updated_at` 排序 |
+| 直链 `/profile` 点返回退出站点 | 预期：Profile `goBack` 无 history 兜底（对比 PlanRecords） |
 | 一次选多张图上传很久才可发 | 预期：串行压缩+上传；任一 `uploading` 即禁用发送 |
 | 首轮未 `done` 就离开再进，气泡没了 | 预期：无 keep-alive，卸载清空 UI；页内停止才会保留气泡；续聊靠历史 id |
 | 对话一直「思考中」、规划超时逻辑对不上 | 预期：chat SSE **无**客户端连接/总时长超时；首包前后端可能摘要；只能「停止」或离开页面 |
